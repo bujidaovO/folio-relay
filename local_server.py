@@ -88,13 +88,22 @@ def make_server(repository, port=4173):
                 return False
             return True
 
-        def body(self):
+        def write_path(self):
+            target = urlsplit(self.path)
+            if target.query or target.fragment:
+                raise ValueError('写入网址不接受参数。Agent 预演请在 JSON 正文中设置 "dryRun": true')
+            return unquote(target.path)
+
+        def body(self, *, allow_preview=False):
             if self.headers.get_content_type() != 'application/json':
                 raise ValueError('请使用 application/json 提交资料')
             length = int(self.headers.get('Content-Length', '0'))
             if not 0 < length <= MAX_BYTES:
                 raise ValueError('提交资料应为 1 字节至 5 MB')
-            return json.loads(self.rfile.read(length))
+            data = json.loads(self.rfile.read(length))
+            if not allow_preview and isinstance(data, dict) and 'dryRun' in data:
+                raise ValueError('此接口不支持 dryRun，未执行操作。请使用 Agent 写入接口预演')
+            return data
 
         def handle_error(self, error):
             if isinstance(error, PermissionError):
@@ -151,7 +160,7 @@ def make_server(repository, port=4173):
             if not self.local_request():
                 return
             try:
-                match = FILE_API.fullmatch(unquote(urlsplit(self.path).path))
+                match = FILE_API.fullmatch(self.write_path())
                 if not match:
                     return self.respond(404, {'error': '请写入明确的项目 JSON 文件'})
                 if not self.headers.get('If-Match'):
@@ -165,8 +174,9 @@ def make_server(repository, port=4173):
             if not self.local_request():
                 return
             try:
-                data = self.body()
-                path = unquote(urlsplit(self.path).path)
+                path = self.write_path()
+                agent = AGENT_API.fullmatch(path)
+                data = self.body(allow_preview=bool(agent and agent[2] in WRITES))
                 if path == '/api/stop':
                     self.respond(200, {'stopped': True})
                     threading.Thread(target=self.server.shutdown, daemon=True).start()
@@ -176,7 +186,7 @@ def make_server(repository, port=4173):
                     if data.get('schemaVersion') != 2:
                         raise ValueError('仅支持版本 2 的项目 JSON 导出包；旧数据仍保留在原文件中')
                     self.respond(201, {'id': repository.install(data.get('files'))})
-                elif (match := AGENT_API.fullmatch(path)) and match[2] in WRITES:
+                elif agent and agent[2] in WRITES:
                     expected = self.headers.get('If-Match')
                     if not expected:
                         return self.respond(428, {'error': '请将 get-context 的 ETag 放入 If-Match'})
@@ -188,7 +198,7 @@ def make_server(repository, port=4173):
                     if data.pop('version', version) != version:
                         raise ValueError('请求中的 version 与 If-Match 不一致')
                     preview = data.pop('dryRun', False)
-                    result = apply_operation(repository, match[1], match[2], data, version, dry_run=preview)
+                    result = apply_operation(repository, agent[1], agent[2], data, version, dry_run=preview)
                     self.respond(200, result, '"' + result['version'] + '"')
                 elif (match := OPEN_LOCATION_API.fullmatch(path)):
                     self.respond(200, open_location(repository, match[1], data.get('key')))

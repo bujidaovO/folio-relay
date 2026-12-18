@@ -19,6 +19,8 @@ const allWeeks=()=>Object.entries(entry()?.files||{}).filter(([,f])=>f.data.kind
 const weekEntry=(week=selectedWeek)=>allWeeks().find(f=>f.data.week===week);
 const handoffEntry=(week=selectedWeek)=>{const w=weekEntry(week);if(!w)return null;const path=w.path.replace('.json','-handoff.json');return {path,...entry().files[path]};};
 const currentWeek=()=>weekEntry(meta().current.week);
+const currentWeekFinal=()=>handoffEntry(meta().current.week)?.data.status==='已完成';
+const canEditDays=w=>!meta().readOnly&&w.path.startsWith('current/')&&!currentWeekFinal();
 const currentDay=()=>currentWeek().data.days.find(d=>d.day===meta().current.day);
 const roadmapEntry=()=>entry()?.files['roadmap.json'];
 const stageFor=week=>roadmapEntry()?.data.stages.find(stage=>stage.id===week.stageId);
@@ -56,7 +58,16 @@ async function load(quiet=false){
 async function saveFile(path,data,expected){
   saving=true;storageStatus('正在保存 JSON…');
   try{await api(`/api/projects/${active}/files/${path}`,{method:'PUT',headers:{'Content-Type':'application/json','If-Match':expected},body:JSON.stringify(data)});await load();storageStatus('已保存到本地 JSON');return true;}
-  catch(error){storageStatus('保存未完成',true);toast(error.message);return false;}finally{saving=false;}
+  catch(error){
+    storageStatus('保存未完成',true);
+    if($('#modal').open){
+      const alert=$('#save-error');
+      alert.textContent=error.message;
+      alert.hidden=false;
+      alert.scrollIntoView({block:'nearest'});
+    }else toast(error.message);
+    return false;
+  }finally{saving=false;}
 }
 function route(target,week=null){if(week!==null)selectedWeek=Number(week);const hash='#'+target;if(location.hash===hash)render();else location.hash=hash;}
 function foldAttrs(key,initial=false,week=selectedWeek){const full=JSON.stringify([active,page,week,key]);return `data-fold="${e(full)}" ${folds.has(full)?folds.get(full)?'open':'':initial?'open':''}`;}
@@ -68,7 +79,10 @@ function render(){
   $('#project-select').innerHTML=workspace.projects.map(p=>`<option value="${e(p.id)}" ${p.id===active?'selected':''}>${e(p.name)}</option>`).join('');
   $('#nav').innerHTML=Object.entries(titles).map(([id,title])=>`<a href="#${id}" data-nav="${id}" class="${page===id?'active':''}">${title}</a>`).join('');
   $('#breadcrumb').textContent=meta()?.name||'本地项目';$('#page-title').textContent=titles[page];$('#page-actions').innerHTML='';
-  $('#notice').hidden=!meta()?.readOnly;$('#notice').innerHTML=meta()?.readOnly?'只读试用项目':'';
+  const showLock=meta()&&['overview','week','weeks'].includes(page)&&currentWeekFinal();
+  $('#notice').hidden=!meta()?.readOnly&&!showLock;
+  $('#notice').innerHTML=meta()?.readOnly?'只读试用项目':showLock
+    ?'本周交接已定稿。要补记或调整进度，请先将周交接改为“进行中”并保存。'+button('编辑本周交接','edit-current-handoff') : '';
   if(!meta()){$('#view').innerHTML=`<div class="card empty"><h2>开始一个本地项目</h2><p>计划、日交接和周交接都保存为 JSON 文件。</p>${button('新建项目','new-project',true)}</div>`;return;}
   if(!weekEntry())selectedWeek=meta().current.week;
   ({overview:renderOverview,goals:renderGoals,week:renderWeek,weeks:renderWeeks,collaboration:renderCollaboration,locations:renderLocations})[page]();
@@ -166,7 +180,7 @@ function copyHandoffPaths(){
 function renderOverview(){
   const p=meta(),day=currentDay(),week=currentWeek().data;
   $('#view').innerHTML=`<div class="card progress"><div><span class="section-label">目前进度</span><h2>${weekName(p.current.week)} <span>/ Day ${String(p.current.day).padStart(2,'0')}</span></h2>${badge(day.status)}</div><div><h3>今日目标</h3>${goals(day.goals)}</div></div><div class="two-column"><div class="card padded"><div class="card-heading"><h2>${stamp(p.current.week,p.current.day)} · 核心任务与结果</h2>${button('展开今日记录 →','today')}</div><p>${plain(day.summary)}</p>${day.reports.length?`<details class="criteria"><summary>最新交接的位置</summary><p>${plain(day.reports.at(-1).nextStep)}</p></details>`:'<p class="muted" style="margin-top:16px">当前逻辑日还没有详细交接。</p>'}</div><div class="card padded"><div class="card-heading"><h2>本周目标</h2>${button('长期目标 →','project-goals')}</div>${goals(week.goals)}<div class="button-stack">${button('查看每日计划','current-week')}${button('查看本周交接','current-handoff')}</div></div></div>`;
-  $('#page-actions').innerHTML=button('项目结构','project-context')+(!p.readOnly?button('记录今日交接','today-report',true):'');
+  $('#page-actions').innerHTML=button('项目结构','project-context')+(canEditDays(currentWeek())?button('记录今日交接','today-report',true):'');
   $('#view').insertAdjacentHTML('beforeend', informationFlagsView(p));
 }
 function informationFlagsView(project){
@@ -262,14 +276,14 @@ function reportView(report,index,total,week){
   return `<details class="report" ${foldAttrs('report:'+report.id,index===total-1,week)}><summary>交接 ${index+1}${index===total-1?' · 最近一份':''}</summary><div class="report-content">${Object.entries(reportFields).filter(([key])=>report[key]).map(([key,title])=>`<section><h3>${title}</h3><p>${plain(report[key])}</p></section>`).join('')}</div></details>`;
 }
 function renderWeek(){
-  const w=weekEntry(),historical=w.path.startsWith('history/'),editable=!meta().readOnly&&!historical;
+  const w=weekEntry(),historical=w.path.startsWith('history/'),editable=canEditDays(w);
   $('#page-title').textContent=`${weekName(w.data.week)} · ${historical?'历史周记录':'每日计划与状态'}`;
   $('#page-actions').innerHTML=button('本周交接','selected-handoff')+button('查看周 JSON','week-json')+(editable?button('新增逻辑日','add-day',true):'');
   $('#view').innerHTML=dailyRecords(w);
   focusDailyRecord();
 }
 function dailyRecords(w){
-  const editable=!meta().readOnly&&w.path.startsWith('current/');
+  const editable=canEditDays(w);
   return `<div class="daily-records" data-week="${w.data.week}">${weeklyGoalCard(w)}<div class="list-tools"><span>逻辑日 · 新到旧</span><div>${button('展开全部','expand')}${button('收起全部','collapse')}</div></div><div class="day-list">${w.data.days.slice().sort((a,b)=>b.day-a.day).map(d=>{
     const current=w.data.week===meta().current.week&&d.day===meta().current.day;
     return `<details class="day-card" data-day="${d.day}" ${foldAttrs('day:'+d.day,focusDay===d.day&&selectedWeek===w.data.week,w.data.week)}><summary><span class="caret">›</span><span class="day-number">${stamp(w.data.week,d.day)}${current?'<small>当前逻辑日</small>':''}</span><span class="day-task">${e(d.summary||d.goals[0]||'尚未填写核心任务')}</span>${badge(d.status)}</summary><div class="day-content"><div class="card-heading"><h3>当天目标</h3>${editable?`<div>${button('编辑计划与状态','edit-day:'+d.day)}${!current?button('设为当前日','set-current:'+d.day):''}</div>`:''}</div>${goals(d.goals)}${d.completionCriteria?`<details class="criteria"><summary>完成标准</summary><p>${plain(d.completionCriteria)}</p></details>`:''}<div class="card-heading report-heading"><h3>详细交接</h3>${editable?button('新增阶段交接','report:'+d.day):''}</div>${d.reports.length?d.reports.map((r,i)=>reportView(r,i,d.reports.length,w.data.week)).join(''):`<p class="muted">${d.status==='休息'?'休息安排；没有额外开发记录。':'尚未提交详细交接。进行中的逻辑日也可以保存阶段记录。'}</p>`}</div></details>`;
@@ -286,7 +300,7 @@ function renderWeeks(){
   $('#page-actions').innerHTML=button('收起全部','collapse');
   $('#view').innerHTML=`<div class="week-list">${allWeeks().map(w=>{
     const h=handoffEntry(w.data.week),current=w.path.startsWith('current/');
-    return `<article class="week-row" data-week="${w.data.week}"><header class="week-row-heading"><h2>${weekName(w.data.week)} <span class="week-location">${current?'当前周':'历史周'}</span></h2><span class="muted">${w.data.days.length} 个逻辑日</span></header><details class="week-section" data-section="handoff" ${foldAttrs('section:handoff',false,w.data.week)}><summary><span class="caret">›</span><span>周交接${h.data.status==='已完成'?'':'草稿'}</span>${badge(h.data.status)}</summary><div class="week-section-body">${handoffContent(h,current)}</div></details><details class="week-section" data-section="days" ${foldAttrs('section:days',false,w.data.week)}><summary><span class="caret">›</span><span>每日详细记录</span></summary><div class="week-section-body"><div class="week-tools">${button('查看周 JSON','week-json')}${current&&!meta().readOnly?button('新增逻辑日','add-day',true):''}</div>${dailyRecords(w)}</div></details></article>`;
+    return `<article class="week-row" data-week="${w.data.week}"><header class="week-row-heading"><h2>${weekName(w.data.week)} <span class="week-location">${current?'当前周':'历史周'}</span></h2><span class="muted">${w.data.days.length} 个逻辑日</span></header><details class="week-section" data-section="handoff" ${foldAttrs('section:handoff',false,w.data.week)}><summary><span class="caret">›</span><span>周交接${h.data.status==='已完成'?'':'草稿'}</span>${badge(h.data.status)}</summary><div class="week-section-body">${handoffContent(h,current)}</div></details><details class="week-section" data-section="days" ${foldAttrs('section:days',false,w.data.week)}><summary><span class="caret">›</span><span>每日详细记录</span></summary><div class="week-section-body"><div class="week-tools">${button('查看周 JSON','week-json')}${canEditDays(w)?button('新增逻辑日','add-day',true):''}</div>${dailyRecords(w)}</div></details></article>`;
   }).join('')}</div>`;
   if(focusSection){const target=document.querySelector(`.week-row[data-week="${focusSection.week}"] [data-section="${focusSection.section}"]`);if(target){target.open=true;folds.set(target.dataset.fold,true);requestAnimationFrame(()=>target.scrollIntoView({block:'start'}));}focusSection=null;}
   focusDailyRecord();
@@ -299,15 +313,27 @@ function handoffContent(h,current){
   const draft=h.data.status!=='已完成',canEdit=!meta().readOnly&&current;
   return `<div class="week-tools">${button('复制 JSON','copy-handoff')}${button('导出周交接 JSON','download-handoff')}${canEdit?button('编辑周交接','edit-handoff',true):''}</div>${draft?'<p class="draft-note">本周尚未结束，这份草稿不代表阶段验收已完成。</p>':''}<div class="handoff-document">${Object.entries(handoffFields).filter(([key])=>h.data[key]).map(([key,title])=>`<section><h2>${title}</h2><p>${plain(h.data[key])}</p></section>`).join('')||'<p class="muted">尚未整理周交接。它应汇总本周成果、当前状态、遗留问题和下周起点。</p>'}</div>${canEdit?`<div class="next-week">${button('归档本周并开始下一周','next-week')}</div>`:''}`;
 }
-function modal(title,html,onSubmit=null,submitLabel='保存'){const dialog=$('#modal');$('#modal-title').textContent=title;$('#modal-body').innerHTML=html;$('#modal-actions').innerHTML=button('关闭','close')+(onSubmit?`<button type="submit" class="primary">${submitLabel}</button>`:'');$('#modal-form').onsubmit=async event=>{event.preventDefault();if(!onSubmit||saving)return;const submit=event.submitter;if(submit)submit.disabled=true;try{await onSubmit(Object.fromEntries(new FormData(event.currentTarget)));}catch(error){toast(error.message);}finally{if(submit)submit.disabled=false;}};dialog.showModal();}
+function modal(title,html,onSubmit=null,submitLabel='保存'){const dialog=$('#modal');$('#modal-title').textContent=title;$('#modal-body').innerHTML=html;$('#modal-actions').innerHTML=button('关闭','close')+(onSubmit?`<button type="submit" class="primary">${submitLabel}</button>`:'');$('#modal-form').onsubmit=async event=>{event.preventDefault();if(!onSubmit||saving)return;const submit=event.submitter;if(submit)submit.disabled=true;try{await onSubmit(Object.fromEntries(new FormData(event.currentTarget)));}catch(error){toast(error.message);}finally{if(submit)submit.disabled=false;}};$('#save-error').hidden=true;dialog.showModal();}
 function field(title,name,value='',area=false,required=false){return `<label class="field">${title}${area?`<textarea name="${name}" ${required?'required':''}>${e(value)}</textarea>`:`<input name="${name}" value="${e(value)}" ${required?'required':''}>`}</label>`;}
 function statusField(status,includeRest=true){return `<label class="field">状态<select name="status">${(includeRest?['未完成','进行中','已完成','休息']:['未完成','进行中','已完成']).map(s=>`<option ${s===status?'selected':''}>${s}</option>`).join('')}</select></label>`;}
 const lines=value=>value.split('\n').map(s=>s.trim()).filter(Boolean);
 function showJson(path){const data=entry().files[path].data;modal(path,`<textarea class="json-view" readonly aria-label="JSON 文件内容">${e(JSON.stringify(data,null,2))}</textarea>`);}
 function editable(){if(meta().readOnly){toast('该项目当前为只读，请新建项目试写 JSON');return false;}return true;}
 function editDay(dayNumber,isNew=false){if(!editable())return;const w=weekEntry(),copy=structuredClone(w.data);const d=isNew?{day:Math.max(...copy.days.map(d=>d.day))+1,status:'未完成',goals:[],summary:'',reports:[]}:copy.days.find(d=>d.day===dayNumber);modal(`${isNew?'新增':'编辑'} ${stamp(copy.week,d.day)}`,`${statusField(d.status)}${field('今日目标（每行一项）','goals',d.goals.join('\n'),true)}${field('核心任务与结果','summary',d.summary,true)}`,async values=>{Object.assign(d,{status:values.status,goals:lines(values.goals),summary:values.summary});if(isNew)copy.days.push(d);copy.status=copy.days.every(d=>['已完成','休息'].includes(d.status))?'已完成':copy.days.some(d=>['进行中','已完成'].includes(d.status))?'进行中':'未完成';if(await saveFile(w.path,copy,w.etag)){$('#modal').close();focusDay=d.day;render();toast('每日计划与状态已保存');}});}
-function addReport(dayNumber){if(!editable())return;const w=weekEntry(),copy=structuredClone(w.data),d=copy.days.find(d=>d.day===dayNumber);modal(`${stamp(copy.week,d.day)} · 阶段交接`,`${statusField(d.status)}${field('核心任务与结果','summary',d.summary,true)}${Object.entries(reportFields).map(([key,title])=>field(title,key,'',true,key==='completed')).join('')}`,async values=>{d.status=values.status;d.summary=values.summary;d.reports.push({id:stamp(copy.week,d.day)+'-'+crypto.randomUUID().slice(0,8),submittedAt:new Date().toISOString(),...Object.fromEntries(Object.keys(reportFields).map(key=>[key,values[key]]))});copy.status=copy.days.every(d=>['已完成','休息'].includes(d.status))?'已完成':'进行中';if(await saveFile(w.path,copy,w.etag)){$('#modal').close();toast('已追加交接，之前的记录保留');}});}
-function editHandoff(){if(!editable())return;const h=handoffEntry();modal(`${weekName(selectedWeek)} · 编辑周交接`,`${statusField(h.data.status,false)}${Object.entries(handoffFields).map(([key,title])=>field(title,key,h.data[key],true)).join('')}`,async values=>{if(values.status==='休息')throw Error('周交接请使用未完成、进行中或已完成');const data={...h.data,...values};if(await saveFile(h.path,data,h.etag)){$('#modal').close();toast('周交接 JSON 已保存');}});}
+function addReport(dayNumber){
+  if(!editable())return;
+  const w=weekEntry(),day=w.data.days.find(d=>d.day===dayNumber);
+  modal(`${stamp(w.data.week,day.day)} · 阶段交接`,`${statusField(day.status)}${field('核心任务与结果','summary',day.summary,true)}${Object.entries(reportFields).map(([key,title])=>field(title,key,'',true,key==='completed')).join('')}`,async values=>{
+    // A failed save leaves the dialog open. Retry from the original snapshot.
+    const copy=structuredClone(w.data),d=copy.days.find(d=>d.day===dayNumber);
+    d.status=values.status;
+    d.summary=values.summary;
+    d.reports.push({id:stamp(copy.week,d.day)+'-'+crypto.randomUUID().slice(0,8),submittedAt:new Date().toISOString(),...Object.fromEntries(Object.keys(reportFields).map(key=>[key,values[key]]))});
+    copy.status=copy.days.every(d=>['已完成','休息'].includes(d.status))?'已完成':'进行中';
+    if(await saveFile(w.path,copy,w.etag)){$('#modal').close();toast('已追加交接，之前的记录保留');}
+  });
+}
+function editHandoff(week=selectedWeek){if(!editable())return;const h=handoffEntry(week);modal(`${weekName(week)} · 编辑周交接`,`${statusField(h.data.status,false)}${Object.entries(handoffFields).map(([key,title])=>field(title,key,h.data[key],true)).join('')}`,async values=>{if(values.status==='休息')throw Error('周交接请使用未完成、进行中或已完成');const data={...h.data,...values};if(await saveFile(h.path,data,h.etag)){$('#modal').close();toast('周交接 JSON 已保存');}});}
 async function setCurrent(day){if(!editable())return;const f=entry().files['project.json'];if(await saveFile('project.json',{...f.data,current:{week:selectedWeek,day:Number(day)}},f.etag))toast('当前逻辑日已更新');}
 function newProject(){modal('新建本地项目',field('项目名称','name','',false,true),async values=>{const result=await api('/api/projects',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(values)});active=result.data.id;selectedWeek=1;await load();$('#modal').close();route('overview');toast('已创建项目与第一周 JSON');},'创建');}
 async function download(data,name){try{if(window.pywebview?.api){const result=await window.pywebview.api.save_json(name,data);if(result.saved)toast('JSON 已导出');return;}const url=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)+'\n'],{type:'application/json'}));const anchor=document.createElement('a');anchor.href=url;anchor.download=name;anchor.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}catch(error){toast('导出未完成：'+error.message);}}
@@ -325,6 +351,7 @@ const actions={
  'project-goals':()=>route('goals'),'roadmap-json':()=>showJson('roadmap.json'),
  'today':()=>{focusDay=meta().current.day;route('week',meta().current.week);},'today-report':()=>{selectedWeek=meta().current.week;addReport(meta().current.day);},
  'current-week':()=>route('week',meta().current.week),'current-handoff':()=>openWeekSection(meta().current.week,'handoff'),'selected-handoff':()=>openWeekSection(selectedWeek,'handoff'),
+ 'edit-current-handoff':()=>editHandoff(meta().current.week),
  'week-json':()=>showJson(weekEntry().path),'add-day':()=>editDay(null,true),'edit-handoff':editHandoff,
  'copy-handoff':()=>copyJson(handoffEntry().data),'download-handoff':()=>download(handoffEntry().data,`week${String(selectedWeek).padStart(2,'0')}-handoff.json`),'next-week':nextWeek,
  'expand':()=>setFolds(true),'collapse':()=>setFolds(false),'export-project':exportProject,'import':()=>{$('#modal').close();$('#import-file').click();},'reload':async()=>{await load();$('#modal').close();toast('已重新读取 JSON');}
