@@ -209,6 +209,11 @@ def blank_roadmap():
     return dict(schemaVersion=VERSION, kind='roadmap', goal={'title': '', 'summary': '', 'outcomes': []}, stages=[], weeklyPlans=[])
 
 
+def require_draft_handoff(handoff):
+    if handoff['status'] == '已完成':
+        raise FileExistsError('周交接已定稿。需要修改每日记录或当前进度时，请先将周交接改为“进行中”并保存')
+
+
 def validate_stage_links(files):
     ids = {s['id'] for s in files.get('roadmap.json', {}).get('stages', [])}
     for plan in files.get('roadmap.json', {}).get('weeklyPlans', []):
@@ -359,9 +364,17 @@ class Repository:
         old = path.read_bytes()
         if expected != etag(old):
             raise FileExistsError('JSON 已被其他窗口或 agent 更新，请重新读取后保存')
+        # The handoff has a separate ETag. It may have been finalized since
+        # the editor opened, even when this file's version is still current.
+        if data['kind'] == 'week':
+            handoff, _ = self.read(project_id, name.replace('.json', '-handoff.json'))
+            require_draft_handoff(handoff)
         if name == 'project.json':
             if data['id'] != project_id:
                 raise ValueError('不能通过编辑文件更改项目 ID')
+            if data['current'] != meta['current']:
+                handoff, _ = self.read(project_id, f"current/week{meta['current']['week']:02}-handoff.json")
+                require_draft_handoff(handoff)
             week, _ = self.read(project_id, f"current/week{data['current']['week']:02}.json")
             if not any(d['day'] == data['current']['day'] for d in week['days']):
                 raise ValueError('所选当前 Day 不存在')

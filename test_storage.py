@@ -144,6 +144,31 @@ class StorageTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.repo.next_week(self.id)
 
+    def test_final_handoff_locks_days_and_progress_but_allows_notes_and_reopening(self):
+        path, handoff = 'current/week01.json', 'current/week01-handoff.json'
+        week, tag = self.repo.read(self.id, path)
+        week['days'][0]['status'] = '已完成'
+        week['days'].append(dict(day=2, status='休息', goals=[], summary='', reports=[]))
+        self.repo.save(self.id, path, week, tag)
+        self.save(handoff, lambda doc: doc.update(status='已完成'))
+        before = self.repo.bundle()
+        backups = self.repo.project_directory(self.id) / BACKUP_DIR
+        copies = set(backups.rglob('*.json'))
+        for name, edit in [('project.json', lambda d: d['current'].update(day=2)),
+                           (path, lambda d: d['days'].append(dict(day=3, status='未完成', goals=[], summary='', reports=[]))),
+                           (path, lambda d: d['days'][0].update(summary='补记'))]:
+            with self.subTest(name=name), self.assertRaisesRegex(FileExistsError, '定稿'):
+                self.save(name, edit)
+        self.assertEqual(self.repo.bundle(), before)
+        self.assertEqual(set(backups.rglob('*.json')), copies)
+        self.save('project.json', lambda d: d.update(contextNotes='仍可维护项目现状'))
+        self.save(handoff, lambda d: d.update(status='进行中'))
+        self.save('project.json', lambda d: d['current'].update(day=2))
+        self.save(path, lambda d: d['days'][0].update(summary='补记'))
+        self.save(handoff, lambda d: d.update(status='已完成'))
+        self.assertEqual(self.repo.next_week(self.id), 2)
+        self.assertEqual(self.repo.read(self.id, 'history/week01.json')[0]['days'][0]['summary'], '补记')
+
     def test_next_week_preserves_reports_and_handoff_in_history(self):
         self.save('current/week01.json', lambda d: d['days'][0].update(status='已完成', summary='本周完成'))
         self.save('current/week01-handoff.json', lambda d: d.update(status='已完成', completed='本周成果', nextStep='下周起点'))

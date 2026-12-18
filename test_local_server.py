@@ -106,6 +106,65 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(len(json.loads(current[2])['reports']), 1)
         self.assertEqual(self.request(base + 'unknown', 'POST', {}, match)[0], 404)
 
+    def test_write_options_cannot_be_silently_ignored(self):
+        base = f'/api/projects/{self.id}/agent/'
+        _, headers, _ = self.request(base + 'get-context')
+        match = {'If-Match': headers['ETag']}
+        payload = dict(week=1, day=1, summary='预演', status='进行中',
+                       report=dict(completed='示例', verification='', understanding='',
+                                   issues='', codeState='', nextStep='核对'))
+        before = self.repo.bundle()
+        for query in ('?dryRun=true', '?dryRun=false', '?dryRun', '?dryrun=1',
+                      '?dryRun=true&dryRun=false', '?other=value'):
+            with self.subTest(query=query):
+                status, _, raw = self.request(base + 'add-report' + query, 'POST', payload, match)
+                self.assertEqual(status, 400)
+                self.assertIn('dryRun', json.loads(raw)['error'])
+        for option in ({'dryRun': 'true'}, {'dryRun': 1}, {'dryRun': None}, {'dryrun': True}):
+            with self.subTest(option=option):
+                self.assertEqual(self.request(base + 'add-report', 'POST', {**payload, **option}, match)[0], 400)
+        _, file_headers, raw = self.request(self.file)
+        week = json.loads(raw)
+        week['days'][0]['summary'] = '不应写入'
+        file_match = {'If-Match': file_headers['ETag']}
+        self.assertEqual(self.request(self.file + '?dryRun=true', 'PUT', week, file_match)[0], 400)
+        self.assertEqual(self.request(self.file, 'PUT', dict(week, dryRun=True), file_match)[0], 400)
+        preview = self.request(base + 'add-report', 'POST', dict(payload, dryRun=True), match)
+        self.assertEqual(preview[0], 200)
+        self.assertTrue(json.loads(preview[2])['dryRun'])
+        self.assertFalse(json.loads(preview[2])['saved'])
+        self.assertEqual(self.repo.bundle(), before)
+        self.assertFalse(list((self.repo.project_directory(self.id) / '备份资料').rglob('*.json')))
+
+    def test_open_page_cannot_write_after_another_client_finalizes_handoff(self):
+        week, revision = self.repo.read(self.id, 'current/week01.json')
+        week['days'][0]['status'] = '已完成'
+        self.repo.save(self.id, 'current/week01.json', week, revision)
+        _, headers, raw = self.request(self.file)
+        match = {'If-Match': headers['ETag']}
+        path = self.file.replace('.json', '-handoff.json')
+        _, h, body = self.request(path)
+        handoff = dict(json.loads(body), status='已完成')
+        status, final, _ = self.request(path, 'PUT', handoff, {'If-Match': h['ETag']})
+        self.assertEqual(status, 200)
+        before = self.repo.bundle()
+        archive = f'/api/projects/{self.id}/next-week'
+        self.assertEqual(self.request(archive + '?dryRun=true', 'POST', {})[0], 400)
+        self.assertEqual(self.request(archive, 'POST', {'dryRun': True})[0], 400)
+        report = dict(id='new', completed='补记', verification='', understanding='',
+                      issues='', codeState='', nextStep='')
+        for change in (dict(reports=[report]), dict(status='进行中'), dict(summary='修改')):
+            changed = json.loads(raw)
+            changed['days'][0].update(change)
+            status, _, body = self.request(self.file, 'PUT', changed, match)
+            self.assertEqual(status, 409)
+            self.assertIn('定稿', json.loads(body)['error'])
+        self.assertEqual(self.repo.bundle(), before)
+        handoff['status'] = '进行中'
+        self.assertEqual(self.request(path, 'PUT', handoff, {'If-Match': final['ETag']})[0], 200)
+        week['days'][0]['reports'].append(report)
+        self.assertEqual(self.request(self.file, 'PUT', week, match)[0], 200)
+
     def test_agent_updates_and_advance_preserve_file_api(self):
         project, tag = self.repo.read(self.id, 'project.json')
         project['agentRoles'] = [dict(id='writer', title='记录', summary='维护', sections=[])]

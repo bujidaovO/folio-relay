@@ -132,6 +132,8 @@ python3 agent_cli.py add-report demo --dry-run --data-dir "资料根目录" < re
 
 `get-context` 返回当日接续内容和版本。管理者可以独立调用 `add-report`、`advance-day`、`update-project` 和 `update-rules`。写入命令从标准输入接收 JSON，预演加 `--dry-run`。应用运行时同样的操作可通过本机 `/api/projects/<ID>/agent/<操作名>` 访问。请求示例、字段范围、版本冲突及预演方法见 [Agent 接口](记录读写说明.md#agent-接口)。
 
+从 v1.2.1 起，HTTP 写入网址附带参数会被拒绝。Agent 预演请在 JSON 正文中使用 `"dryRun": true`。周交接已定稿时，若要补记或切换逻辑日，先点“编辑本周交接”，将状态改为“进行中”并保存。
+
 ### 通用文件接口
 
 单文件接口从“正在使用文件”目录起算相对文件名：
@@ -150,7 +152,7 @@ python3 agent_cli.py add-report demo --dry-run --data-dir "资料根目录" < re
 
 ```sh
 python -m unittest discover -s . -p 'test_*.py'
-node --test test_reading_plan.js test_theme.js
+node --test test_reading_plan.js test_theme.js test_week_lock.js
 ```
 
 Node 只用于此项前端逻辑检查，应用运行不依赖 Node。资料和打包资源检查可显式选择独立资料目录：

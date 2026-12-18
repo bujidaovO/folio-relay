@@ -1,7 +1,7 @@
 """Project-scoped operations shared by the local Agent CLI and HTTP server."""
 from datetime import datetime
 
-from storage import REPORT_FIELDS, STATUSES, etag, number, text
+from storage import REPORT_FIELDS, STATUSES, etag, number, require_draft_handoff, text
 
 WRITES = ('add-report', 'advance-day', 'update-project', 'update-rules')
 PROJECT_FIELDS = {'description', 'contextNotes', 'constraints', 'runtime', 'structure', 'collaboration'}
@@ -183,8 +183,8 @@ def apply_operation(repo, project_id, action, payload, version, *, dry_run=False
             raise PermissionError('只读项目不能执行写入')
         if state.version != version or (week, day) != (state.week['week'], state.day['day']):
             raise FileExistsError('版本或当前逻辑日已变化，请重新 get-context 后核对')
-        if action in ('add-report', 'advance-day') and state.handoff['status'] == '已完成':
-            raise FileExistsError('本周交接已定稿，请核对是否应归档，或先将周交接改回草稿')
+        if action in ('add-report', 'advance-day'):
+            require_draft_handoff(state.handoff)
 
         path, data, expected = 'project.json', project, state.project_tag
         if action == 'add-report':
