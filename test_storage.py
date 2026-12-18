@@ -29,6 +29,22 @@ class StorageTests(unittest.TestCase):
         bundle, _ = self.repo.bundle()
         self.assertEqual(bundle['projects'][0]['files']['current/week01.json']['data']['days'][0]['goals'], ['agent 直接修改 JSON'])
 
+    def test_information_flags_preserve_the_project_and_require_an_explicit_status(self):
+        original, _ = self.repo.read(self.id, 'project.json')
+        flag = dict(id='flag-old-port', status='needs_review', subject='上周交接中的端口',
+                    reason='启动时核对实际监听端口', week=1, day=1)
+        self.save('project.json', lambda data: data.update(informationFlags=[flag]))
+        current, etag = self.repo.read(self.id, 'project.json')
+        self.assertEqual(current, {**original, 'informationFlags': [flag]})
+
+        invalid = {**current, 'informationFlags': [{**flag, 'status': False}]}
+        with self.assertRaisesRegex(ValueError, '待复核或已失效'):
+            self.repo.save(self.id, 'project.json', invalid, etag)
+        self.assertEqual(self.repo.read(self.id, 'project.json')[0], current)
+
+        self.save('project.json', lambda data: data.pop('informationFlags'))
+        self.assertEqual(self.repo.read(self.id, 'project.json')[0], original)
+
     def test_report_history_and_unknown_fields_are_preserved(self):
         report = dict(id='part-1', **{field: '' for field in REPORT_FIELDS}, decision='保留一次讨论结论')
         report['completed'] = '第一段完成'

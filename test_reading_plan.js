@@ -63,3 +63,22 @@ test('roles without scenario configuration retain their basic reading list',()=>
   assert.equal(plan.scenario.id,'daily');
   assert.deepEqual(plan.required.map(x=>x.key),['project']);
 });
+test('agent access uses the live project address and selected role without persisting a path',()=>{
+  const data={...locations(),project_id:'demo',project_name:'示例',agent_command:"python3 '/moved/agent_cli.py' get-context demo"};
+  const access=ReadingPlan.agentAccess(data,'http://127.0.0.1:4857','execution');
+  assert.equal(access.url,'http://127.0.0.1:4857/api/projects/demo/agent/get-context?role=execution');
+  assert.match(access.command,/get-context demo --role execution$/);
+  assert.match(access.instructions,/--dry-run/);
+  assert.match(access.instructions,/记录读写说明.md/);
+  const message=ReadingPlan.startupMessage({name:'示例'},role,ReadingPlan.build(role,data,'daily'),access);
+  assert.ok(message.includes(access.command));
+  assert.ok(!JSON.stringify(role).includes('agent_cli'));
+});
+test('read-only and HTTP-only projects never receive a write recipe',()=>{
+  const data={...locations(),project_id:'demo',project_name:'示例',read_only:true,agent_command:null};
+  const access=ReadingPlan.agentAccess(data,'http://127.0.0.1:4174');
+  assert.equal(access.command,'');
+  assert.match(access.instructions,/GET http:\/\/127.0.0.1:4174/);
+  assert.match(access.instructions,/只读/);
+  assert.doesNotMatch(access.instructions,/add-report|advance-day|undefined/);
+});

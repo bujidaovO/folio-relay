@@ -10,15 +10,17 @@ import threading
 import webbrowser
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import URLError
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 from urllib.request import Request, urlopen
 
+from operations import WRITES, apply_operation, get_context
 from storage import Repository, MAX_BYTES
-from app_paths import default_data_directory, resource_directory
+from app_paths import agent_command, default_data_directory, resource_directory
 from platform_support import open_path
 
 ROOT = resource_directory()
 APP_ID = 'project-notes-local-v2'
+AGENT_API = re.compile(r'^/api/projects/([a-z][a-z0-9-]{0,63})/agent/([a-z-]+)$')
 FILE_API = re.compile(r'^/api/projects/([a-z][a-z0-9-]{0,63})/files/(.+)$')
 WEEK_API = re.compile(r'^/api/projects/([a-z][a-z0-9-]{0,63})/next-week$')
 LOCATIONS_API = re.compile(r'^/api/projects/([a-z][a-z0-9-]{0,63})/locations$')
@@ -47,6 +49,9 @@ def make_server(repository, port=4173):
     class Handler(SimpleHTTPRequestHandler):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, directory=str(ROOT / 'dist'), **kwargs)
+
+        extensions_map = {**SimpleHTTPRequestHandler.extensions_map, '.css': 'text/css',
+                          '.svg': 'image/svg+xml', '.html': 'text/html'}
 
         def guess_type(self, path):
             # Windows MIME registry entries can map .js to text/plain.
@@ -117,8 +122,18 @@ def make_server(repository, port=4173):
                         self.respond(304, revision=revision)
                     else:
                         self.respond(200, data, revision)
+                elif (match := AGENT_API.fullmatch(path)) and match[2] == 'get-context':
+                    query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+                    if (query.keys() - {'role', 'reports'} or len(query.get('role', [])) > 1
+                            or query.get('reports', ['latest']) not in (['latest'], ['all'])):
+                        raise ValueError('可选参数为 role=<角色ID> 与 reports=all')
+                    data = get_context(repository, match[1], role=query.get('role', [None])[0],
+                                       reports=query.get('reports') == ['all'])
+                    self.respond(200, data, '"' + data['version'] + '"')
                 elif (match := LOCATIONS_API.fullmatch(path)):
-                    self.respond(200, repository.locations(match[1]))
+                    locations = repository.locations(match[1])
+                    locations['agent_command'] = agent_command(repository.directory, match[1])
+                    self.respond(200, locations)
                 elif (match := FILE_API.fullmatch(path)):
                     with repository.locked():
                         data, revision = repository.read(match[1], match[2])
@@ -161,6 +176,20 @@ def make_server(repository, port=4173):
                     if data.get('schemaVersion') != 2:
                         raise ValueError('仅支持版本 2 的项目 JSON 导出包；旧数据仍保留在原文件中')
                     self.respond(201, {'id': repository.install(data.get('files'))})
+                elif (match := AGENT_API.fullmatch(path)) and match[2] in WRITES:
+                    expected = self.headers.get('If-Match')
+                    if not expected:
+                        return self.respond(428, {'error': '请将 get-context 的 ETag 放入 If-Match'})
+                    if not re.fullmatch(r'"[a-f0-9]{64}"', expected):
+                        raise ValueError('If-Match 请原样使用 get-context 的 ETag，包含双引号')
+                    if not isinstance(data, dict):
+                        raise ValueError('请提交 JSON 对象')
+                    version = expected[1:-1]
+                    if data.pop('version', version) != version:
+                        raise ValueError('请求中的 version 与 If-Match 不一致')
+                    preview = data.pop('dryRun', False)
+                    result = apply_operation(repository, match[1], match[2], data, version, dry_run=preview)
+                    self.respond(200, result, '"' + result['version'] + '"')
                 elif (match := OPEN_LOCATION_API.fullmatch(path)):
                     self.respond(200, open_location(repository, match[1], data.get('key')))
                 elif (match := WEEK_API.fullmatch(path)):

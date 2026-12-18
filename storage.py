@@ -19,6 +19,7 @@ ACTIVE_DIR = '正在使用文件'
 BACKUP_DIR = '备份资料'
 MAX_BYTES = 5_000_000
 STATUSES = {'未完成', '进行中', '已完成', '休息'}
+INFORMATION_FLAG_STATUSES = ('needs_review', 'outdated')
 REPORT_FIELDS = ('completed', 'verification', 'understanding', 'issues', 'codeState', 'nextStep')
 HANDOFF_FIELDS = ('summary', 'completed', 'verification', 'projectState', 'openItems', 'notes', 'nextStep')
 FILE_RE = re.compile(r'^(current|history)/week(\d{2,3})(-handoff)?\.json$')
@@ -124,6 +125,20 @@ def validate_document(path, data):
             raise ValueError('项目结构格式不正确')
         if 'runtime' in data and (not isinstance(data['runtime'], dict) or not all(text(v) for v in data['runtime'].values())):
             raise ValueError('运行说明必须使用文本字段')
+        flags = data.get('informationFlags', [])
+        if not isinstance(flags, list):
+            raise ValueError('信息标记必须为列表')
+        flag_ids = set()
+        for flag in flags:
+            if not isinstance(flag, dict) or not isinstance(flag.get('id'), str) or not ID_RE.fullmatch(flag['id']) or flag['id'] in flag_ids:
+                raise ValueError('信息标记需要独立且有效的 ID')
+            if flag.get('status') not in INFORMATION_FLAG_STATUSES:
+                raise ValueError('信息标记状态必须为待复核或已失效')
+            if not all(text(flag.get(key)) and flag[key].strip() for key in ('subject', 'reason')) or not text(flag.get('replacement', '')):
+                raise ValueError('信息标记需要写明条目、出处和依据或核对事项')
+            if not number(flag.get('week')) or not number(flag.get('day')):
+                raise ValueError('信息标记需要有效的逻辑周和逻辑日')
+            flag_ids.add(flag['id'])
         return data
     match = FILE_RE.fullmatch(path)
     if not match or data.get('week') != int(match[2]):
@@ -330,33 +345,39 @@ class Repository:
         atomic_write(target, raw)
 
     def save(self, project_id, name, data, expected):
+        with self.locked():
+            return self.save_locked(project_id, name, data, expected)
+
+    def save_locked(self, project_id, name, data, expected, *, dry_run=False):
+        """Caller holds locked() across the complete read, check and write."""
         validate_document(name, data)
         raw = encode(data)
-        with self.locked():
-            meta, _ = self.read(project_id, 'project.json')
-            if meta.get('readOnly'):
-                raise PermissionError('该项目当前为只读；可新建项目试写 JSON')
-            path = self.path(project_id, name)
-            old = path.read_bytes()
-            if expected != etag(old):
-                raise FileExistsError('JSON 已被其他窗口或 agent 更新，请重新读取后保存')
-            if name == 'project.json':
-                if data['id'] != project_id:
-                    raise ValueError('不能通过编辑文件更改项目 ID')
-                week, _ = self.read(project_id, f"current/week{data['current']['week']:02}.json")
-                if not any(d['day'] == data['current']['day'] for d in week['days']):
-                    raise ValueError('所选当前 Day 不存在')
-            elif name == f"current/week{meta['current']['week']:02}.json":
-                if not any(d['day'] == meta['current']['day'] for d in data['days']):
-                    raise ValueError('不能删除当前逻辑日')
-            if name.endswith('-handoff.json') and data['status'] == '已完成':
-                week, _ = self.read(project_id, name.replace('-handoff.json', '.json'))
-                if any(day['status'] not in {'已完成', '休息'} for day in week['days']):
-                    raise ValueError('本周仍有未完成或进行中的逻辑日，周交接请保存为草稿')
-            if name == 'roadmap.json' or data['kind'] == 'week':
-                self.files(project_id, overrides={name: data})
-            self.backup(project_id, name, old)
-            atomic_write(path, raw)
+        meta, _ = self.read(project_id, 'project.json')
+        if meta.get('readOnly'):
+            raise PermissionError('该项目当前为只读；可新建项目试写 JSON')
+        path = self.path(project_id, name)
+        old = path.read_bytes()
+        if expected != etag(old):
+            raise FileExistsError('JSON 已被其他窗口或 agent 更新，请重新读取后保存')
+        if name == 'project.json':
+            if data['id'] != project_id:
+                raise ValueError('不能通过编辑文件更改项目 ID')
+            week, _ = self.read(project_id, f"current/week{data['current']['week']:02}.json")
+            if not any(d['day'] == data['current']['day'] for d in week['days']):
+                raise ValueError('所选当前 Day 不存在')
+        elif name == f"current/week{meta['current']['week']:02}.json":
+            if not any(d['day'] == meta['current']['day'] for d in data['days']):
+                raise ValueError('不能删除当前逻辑日')
+        if name.endswith('-handoff.json') and data['status'] == '已完成':
+            week, _ = self.read(project_id, name.replace('-handoff.json', '.json'))
+            if any(day['status'] not in {'已完成', '休息'} for day in week['days']):
+                raise ValueError('本周仍有未完成或进行中的逻辑日，周交接请保存为草稿')
+        if name == 'roadmap.json' or data['kind'] == 'week':
+            self.files(project_id, overrides={name: data})
+        if dry_run or old == raw:
+            return expected
+        self.backup(project_id, name, old)
+        atomic_write(path, raw)
         return etag(raw)
 
     def install(self, files):

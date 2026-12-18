@@ -7,6 +7,7 @@ const weekName=week=>`Week ${String(week).padStart(2,'0')}`;
 const titles={overview:'项目概览',goals:'项目目标',week:'当前周',weeks:'周记录',collaboration:'协作说明',locations:'文件位置'};
 const reportFields={completed:'实际完成',verification:'验证结果',understanding:'关键理解',issues:'问题与处理',codeState:'代码与 Git',nextStep:'下一步位置'};
 const handoffFields={summary:'周交接概述',completed:'本周实际完成',verification:'验证结论',projectState:'周末项目状态',openItems:'未完成与遗留问题',notes:'需要保留的信息',nextStep:'下周起点'};
+const informationFlagLabels={needs_review:'待复核',outdated:'已失效'};
 let workspace={schemaVersion:2,projects:[]},active='',selectedWeek=null,page='overview',bundleEtag=null,saving=false,toastTimer,focusDay=null,focusSection=null,focusStage=null;
 const folds=new Map();
 const roleScenes=new Map();
@@ -79,6 +80,7 @@ async function renderCollaboration(){
     const result=await api(`/api/projects/${id}/locations`);
     if(active!==id||page!=='collaboration'||request!==collaborationRequest)return;
     locationCache.set(id,result.data);
+    $('#page-actions').innerHTML=button('Agent 接口','agent-access');
     $('#view').innerHTML=`<p class="collaboration-intro">选好角色和本次场景，文件清单会标明必读、按需、用途与读取时机。</p>${roles.length?`<div class="role-list">${roles.map(role=>{
       const plan=ReadingPlan.build(role,result.data,roleScenes.get(JSON.stringify([id,role.id])));
       const groups=[['必读文件',plan.required],['按需文件',plan.optional]].filter(([,items])=>items.length);
@@ -94,15 +96,33 @@ async function roleContext(id){
   if(!role)throw Error('请先选择有效的角色');
   const sceneId=roleScenes.get(JSON.stringify([projectId,role.id]));
   const result=await api(`/api/projects/${projectId}/locations`);
-  return {p,role,plan:ReadingPlan.build(role,result.data,sceneId)};
+  if(active!==projectId||page!=='collaboration')throw Error('项目或页面已切换，请重新复制');
+  return {p,role,plan:ReadingPlan.build(role,result.data,sceneId),access:ReadingPlan.agentAccess(result.data,location.origin,role.id)};
 }
 async function copyRolePaths(id){
   const {plan}=await roleContext(id);
   return copyText(ReadingPlan.fileList(plan),'文件用途与位置已复制');
 }
 async function copyRole(id){
-  const {p,role,plan}=await roleContext(id);
-  return copyText(ReadingPlan.startupMessage(p,role,plan),'场景、文件用途与启动消息已复制');
+  const {p,role,plan,access}=await roleContext(id);
+  return copyText(ReadingPlan.startupMessage(p,role,plan,access),'已复制启动消息和本机读取方式');
+}
+function showAgentAccess(){
+  const data=locationData(),access=ReadingPlan.agentAccess(data,location.origin);
+  const row=(label,value,action)=>`<div class="agent-method"><h3>${label}</h3><div class="location-path-line"><code>${e(value)}</code><button type="button" data-action="${action}" aria-label="复制${action==='copy-agent-command'?'读取命令':'本机地址'}">复制</button></div></div>`;
+  modal('Agent 接口',`<section class="agent-access">
+    <p>同机 Agent 可用以下任一方式读取「${e(data.project_name)}」的当前任务、最新交接和版本。</p>
+    ${access.command?row('命令行 · 关闭应用后仍可用',access.command,'copy-agent-command'):''}
+    ${row('本机 HTTP · 应用运行时可用',access.url,'copy-agent-url')}
+    <p class="muted">${e(access.limits)}${data.read_only?'':'写入前可先预演，确认要更新的文件。'}</p>
+    <div class="role-actions">${button('复制接入说明','copy-agent-access',true)}${button('打开记录读写说明','open-location:agent-guide')}</div>
+    <p class="agent-feedback" role="status"></p></section>`);
+}
+async function copyAgentAccess(key){
+  const access=ReadingPlan.agentAccess(locationData(),location.origin);
+  await copyText(access[key]);
+  const feedback=$('.agent-feedback');
+  if(feedback)feedback.textContent='已复制'+({command:'读取命令',url:'本机地址',instructions:'接入说明'})[key];
 }
 async function renderLocations(){
   const id=active,request=++locationRequest;
@@ -147,6 +167,65 @@ function renderOverview(){
   const p=meta(),day=currentDay(),week=currentWeek().data;
   $('#view').innerHTML=`<div class="card progress"><div><span class="section-label">目前进度</span><h2>${weekName(p.current.week)} <span>/ Day ${String(p.current.day).padStart(2,'0')}</span></h2>${badge(day.status)}</div><div><h3>今日目标</h3>${goals(day.goals)}</div></div><div class="two-column"><div class="card padded"><div class="card-heading"><h2>${stamp(p.current.week,p.current.day)} · 核心任务与结果</h2>${button('展开今日记录 →','today')}</div><p>${plain(day.summary)}</p>${day.reports.length?`<details class="criteria"><summary>最新交接的位置</summary><p>${plain(day.reports.at(-1).nextStep)}</p></details>`:'<p class="muted" style="margin-top:16px">当前逻辑日还没有详细交接。</p>'}</div><div class="card padded"><div class="card-heading"><h2>本周目标</h2>${button('长期目标 →','project-goals')}</div>${goals(week.goals)}<div class="button-stack">${button('查看每日计划','current-week')}${button('查看本周交接','current-handoff')}</div></div></div>`;
   $('#page-actions').innerHTML=button('项目结构','project-context')+(!p.readOnly?button('记录今日交接','today-report',true):'');
+  $('#view').insertAdjacentHTML('beforeend', informationFlagsView(p));
+}
+function informationFlagsView(project){
+  const flags=project.informationFlags||[];
+  const groups=Object.entries(informationFlagLabels).map(([status,label])=>{
+    const matches=flags.filter(flag=>flag.status===status);
+    if(!matches.length)return '';
+    const cards=matches.map(flag=>`<article class="information-flag">
+      <div class="card-heading"><h3>${e(flag.subject)}</h3>${project.readOnly?'':button('编辑','information-flag:'+flag.id)}</div>
+      <p>${plain(flag.reason)}</p>
+      ${flag.replacement?`<p>现行说明见 ${plain(flag.replacement)}</p>`:''}
+      <p class="muted">更新于 ${stamp(flag.week,flag.day)}</p>
+    </article>`).join('');
+    return `<section class="information-flag-group"><h3>${badge(label)} <span class="muted">${matches.length} 条</span></h3>${cards}</section>`;
+  }).join('');
+  return `<section class="card padded information-flags" aria-label="信息标记">
+    <div class="card-heading"><h2>信息标记</h2>${project.readOnly?'':button('添加标记','information-flag')}</div>
+    ${groups||'<p class="muted">有具体疑点时标为待复核，确认旧说明已被替换时标为已失效。</p>'}
+  </section>`;
+}
+
+function editInformationFlag(id){
+  if(!editable())return;
+  const file=entry().files['project.json'];
+  const project=structuredClone(file.data);
+  const flags=project.informationFlags||[];
+  const index=flags.findIndex(flag=>flag.id===id);
+  if(id&&index<0)throw Error('该标记已不存在，请重新读取资料');
+  const flag=flags[index];
+  const options=Object.entries(informationFlagLabels).map(([status,label])=>
+    `<option value="${status}" ${status===flag?.status?'selected':''}>${label}</option>`).join('');
+  modal(flag?'编辑信息标记':'添加信息标记', `
+    <label class="field">标记<select name="status">${options}${flag?'<option value="">移除标记</option>':''}</select></label>
+    ${field('哪条信息与出处','subject',flag?.subject,false,true)}
+    ${field('失效依据或待核对事项','reason',flag?.reason,true,true)}
+    ${field('现行说明的位置（选填）','replacement',flag?.replacement)}`, async values=>{
+    if(!values.status){
+      flags.splice(index,1);
+    }else{
+      const updated={
+        ...flag,
+        id:flag?.id||'flag-'+crypto.randomUUID(),
+        status:values.status,
+        subject:values.subject.trim(),
+        reason:values.reason.trim(),
+        replacement:values.replacement.trim(),
+        week:project.current.week,
+        day:project.current.day
+      };
+      if(flag)flags[index]=updated;
+      else flags.push(updated);
+    }
+    if(flags.length)project.informationFlags=flags;
+    else delete project.informationFlags;
+    if(await saveFile('project.json',project,file.etag)){
+      $('#modal').close();
+      toast(values.status?'信息标记已保存':'信息标记已移除');
+    }
+  });
 }
 function weeklyGoalCard(w){
   const stage=stageFor(w.data);
@@ -238,6 +317,9 @@ function dataTools(){modal('本地 JSON 资料',`<p>每个项目独立存放，�
 function nextWeek(){if(!editable())return;modal('归档本周并开始下一周',`<p>本周所有工作日和周交接均须完成。归档后保留完整日记录和独立周交接，再创建新的 Week ${selectedWeek+1}。</p>`,async()=>{const result=await api(`/api/projects/${active}/next-week`,{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});selectedWeek=result.data.week;await load();$('#modal').close();route('week');toast('已归档并建立下一周');},'归档并开始');}
 function setFolds(open,scope=$('#view')){scope.querySelectorAll('details[data-fold]').forEach(el=>{el.open=open;folds.set(el.dataset.fold,open);});}
 const actions={
+ 'agent-access':showAgentAccess,'copy-agent-command':()=>copyAgentAccess('command'),
+ 'copy-agent-url':()=>copyAgentAccess('url'),'copy-agent-access':()=>copyAgentAccess('instructions'),
+ 'information-flag':editInformationFlag,
  'refresh-locations':renderLocations,'copy-location':copyLocation,'copy-handoff-paths':copyHandoffPaths,'copy-record-directory':()=>copyText(locationData().project_directory,'记录目录已复制'),
  'new-project':()=>{$('#modal').close();newProject();},'data-tools':dataTools,'project-context':showProjectContext,'close':()=>$('#modal').close(),
  'project-goals':()=>route('goals'),'roadmap-json':()=>showJson('roadmap.json'),
@@ -247,7 +329,7 @@ const actions={
  'copy-handoff':()=>copyJson(handoffEntry().data),'download-handoff':()=>download(handoffEntry().data,`week${String(selectedWeek).padStart(2,'0')}-handoff.json`),'next-week':nextWeek,
  'expand':()=>setFolds(true),'collapse':()=>setFolds(false),'export-project':exportProject,'import':()=>{$('#modal').close();$('#import-file').click();},'reload':async()=>{await load();$('#modal').close();toast('已重新读取 JSON');}
 };
-document.addEventListener('click',async event=>{const nav=event.target.closest('[data-nav]');if(nav){event.preventDefault();if(nav.dataset.nav==='week')selectedWeek=meta()?.current.week;route(nav.dataset.nav);return;}const action=event.target.closest('[data-action]');if(!action)return;event.preventDefault();const week=action.closest('[data-week]');if(week)selectedWeek=Number(week.dataset.week);const [name,arg]=action.dataset.action.split(':');try{if(name==='edit-day')editDay(Number(arg));else if(name==='report')addReport(Number(arg));else if(name==='set-current')await setCurrent(Number(arg));else if(name==='stage'){focusStage=arg;route('goals');}else if(name==='week-record')openWeekSection(Number(arg),'days');else if(name==='week-handoff')openWeekSection(Number(arg),'handoff');else if(name==='copy-role')await copyRole(arg);else if(name==='copy-role-paths')await copyRolePaths(arg);else if(name==='copy-location')await copyLocation(arg);else if(name==='open-location')await openLocation(arg);else if(name==='expand'||name==='collapse')setFolds(name==='expand',action.closest('.daily-records')||$('#view'));else await actions[name]?.();}catch(error){toast(error.message);}});
+document.addEventListener('click',async event=>{const nav=event.target.closest('[data-nav]');if(nav){event.preventDefault();if(nav.dataset.nav==='week')selectedWeek=meta()?.current.week;route(nav.dataset.nav);return;}const action=event.target.closest('[data-action]');if(!action)return;event.preventDefault();const week=action.closest('[data-week]');if(week)selectedWeek=Number(week.dataset.week);const [name,arg]=action.dataset.action.split(':');try{if(name==='edit-day')editDay(Number(arg));else if(name==='report')addReport(Number(arg));else if(name==='set-current')await setCurrent(Number(arg));else if(name==='stage'){focusStage=arg;route('goals');}else if(name==='week-record')openWeekSection(Number(arg),'days');else if(name==='week-handoff')openWeekSection(Number(arg),'handoff');else if(name==='copy-role')await copyRole(arg);else if(name==='copy-role-paths')await copyRolePaths(arg);else if(name==='copy-location')await copyLocation(arg);else if(name==='open-location')await openLocation(arg);else if(name==='expand'||name==='collapse')setFolds(name==='expand',action.closest('.daily-records')||$('#view'));else await actions[name]?.(arg);}catch(error){toast(error.message);}});
 document.addEventListener('change',event=>{const id=event.target.dataset.roleScenario;if(!id)return;roleScenes.set(JSON.stringify([active,id]),event.target.value);renderCollaboration();});
 document.addEventListener('toggle',event=>{if(event.target.isConnected&&event.target.dataset.fold)folds.set(event.target.dataset.fold,event.target.open);},true);
 $('#project-select').onchange=event=>{active=event.target.value;selectedWeek=meta().current.week;render();};
