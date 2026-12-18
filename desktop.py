@@ -134,6 +134,9 @@ class DesktopBridge:
 
 
 def main():
+    if sys.argv[1:2] == ['agent']:
+        from agent_cli import main as agent_main
+        sys.exit(agent_main(sys.argv[2:]))
     parser = argparse.ArgumentParser(description='项目札记 · 桌面应用')
     parser.add_argument('--data-dir', type=Path, default=default_data_directory())
     parser.add_argument('--check', action='store_true', help='只校验资料和打包资源，不打开窗口')

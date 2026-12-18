@@ -1,4 +1,5 @@
 import json
+from http.server import SimpleHTTPRequestHandler
 from pathlib import Path
 import subprocess
 import shutil
@@ -53,6 +54,16 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(json.loads(raw)['kind'], 'week')
         self.assertEqual(self.request(self.file.replace('.json', '-handoff.json'))[0], 200)
 
+    def test_scripts_use_javascript_mime_even_when_platform_mapping_is_wrong(self):
+        with patch.object(SimpleHTTPRequestHandler, 'guess_type', return_value='text/plain'):
+            for name in ('theme.js', 'reading-plan.js', 'app.js', 'help.js'):
+                with self.subTest(name=name):
+                    status, headers, _ = self.request('/' + name)
+                    self.assertEqual(status, 200)
+                    normalized = {key.lower(): value for key, value in headers.items()}
+                    self.assertEqual(normalized['content-type'], 'text/javascript')
+                    self.assertEqual(normalized['x-content-type-options'], 'nosniff')
+
     def test_conditional_read_and_conflicting_write(self):
         _, headers, _ = self.request('/api/workspace')
         self.assertEqual(self.request('/api/workspace', headers={'If-None-Match': headers['ETag']})[0], 304)
@@ -62,6 +73,70 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.request(self.file, 'PUT', data, {'If-Match': headers['ETag']})[0], 200)
         self.assertEqual(self.request(self.file, 'PUT', data, {'If-Match': headers['ETag']})[0], 409)
         self.assertEqual(self.request(self.file, 'PUT', data)[0], 428)
+
+    def test_agent_context_and_write_preconditions(self):
+        base = f'/api/projects/{self.id}/agent/'
+        path = base + 'get-context'
+        status, headers, raw = self.request(path)
+        self.assertEqual(status, 200)
+        context = json.loads(raw)
+        self.assertEqual(headers['ETag'], '"' + context['version'] + '"')
+        self.assertEqual(context['projectId'], self.id)
+        self.assertEqual(self.request(path + '?role=unknown')[0], 400)
+        self.assertEqual(self.request(path + '?reports=all&reports=latest')[0], 400)
+        self.assertEqual(self.request(path, headers={'Origin': 'https://example.com'})[0], 403)
+        target = base + 'add-report'
+        payload = dict(week=1, day=1, summary='新交接', status='进行中',
+                       report=dict(completed='整理', verification='未验证', understanding='',
+                                   issues='', codeState='', nextStep='核对'))
+        match = {'If-Match': headers['ETag']}
+        self.assertEqual(self.request(target, 'POST', payload)[0], 428)
+        self.assertEqual(self.request(target, 'POST', payload, {'If-Match': '*'})[0], 400)
+        self.assertEqual(self.request(target, 'POST', payload, {**match, 'Origin': 'https://example.com'})[0], 403)
+        preview = self.request(target, 'POST', dict(payload, dryRun=True), match)
+        self.assertEqual(preview[1]['ETag'], headers['ETag'])
+        self.assertFalse(json.loads(preview[2])['saved'])
+        status, saved, raw = self.request(target, 'POST', payload, match)
+        self.assertEqual(status, 200)
+        self.assertNotEqual(saved['ETag'], headers['ETag'])
+        self.assertEqual(json.loads(raw)['reportId'], 'W01D01-part01')
+        self.assertEqual(self.request(target, 'POST', payload, match)[0], 409)
+        current = self.request(path + '?reports=all')
+        self.assertEqual(current[1]['ETag'], saved['ETag'])
+        self.assertEqual(len(json.loads(current[2])['reports']), 1)
+        self.assertEqual(self.request(base + 'unknown', 'POST', {}, match)[0], 404)
+
+    def test_agent_updates_and_advance_preserve_file_api(self):
+        project, tag = self.repo.read(self.id, 'project.json')
+        project['agentRoles'] = [dict(id='writer', title='记录', summary='维护', sections=[])]
+        self.repo.save(self.id, 'project.json', project, tag)
+        week, tag = self.repo.read(self.id, 'current/week01.json')
+        week['days'][0]['status'] = '已完成'
+        week['days'].append(dict(day=2, status='未完成', goals=[], summary='', reports=[]))
+        self.repo.save(self.id, 'current/week01.json', week, tag)
+        base = f'/api/projects/{self.id}/agent/'
+        path = base + 'get-context?role=writer'
+        tag = self.request(path)[1]['ETag']
+        for action, body in [('update-project', dict(changes=dict(contextNotes='已核对'))),
+                             ('update-rules', dict(roleId='writer', changes=dict(summary='整理报告'))),
+                             ('advance-day', {})]:
+            status, headers, raw = self.request(base + action, 'POST', dict(body, week=1, day=1),
+                                                {'If-Match': tag})
+            self.assertEqual(status, 200, raw)
+            tag = headers['ETag']
+        current = json.loads(self.request(path)[2])
+        self.assertEqual(current['day'], 2)
+        self.assertEqual(current['role']['summary'], '整理报告')
+        self.assertEqual(current['contextNotes'], '已核对')
+        self.assertEqual(json.loads(self.request(self.file)[2]), week)
+
+    def test_static_resource_types_do_not_depend_on_os_associations(self):
+        with patch('mimetypes.guess_type', return_value=('text/plain', None)):
+            for path, expected in [('/index.html', 'text/html'), ('/style.css', 'text/css'),
+                                   ('/brand.svg', 'image/svg+xml')]:
+                status, headers, _ = self.request(path)
+                self.assertEqual(status, 200)
+                self.assertEqual({k.lower(): v for k, v in headers.items()}['content-type'], expected)
 
     def test_locations_are_local_readonly_metadata(self):
         _, before, _ = self.request('/api/workspace')
@@ -124,7 +199,7 @@ class ServerTests(unittest.TestCase):
         source = Path(__file__).resolve().parent
         moved = Path(self.temp.name) / '迁移后的目录 有空格' / 'trial'
         moved.mkdir(parents=True)
-        for name in ('local_server.py', 'storage.py', 'app_paths.py', 'platform_support.py', '记录读写说明.md'):
+        for name in ('local_server.py', 'operations.py', 'agent_cli.py', 'storage.py', 'app_paths.py', 'platform_support.py', '记录读写说明.md'):
             shutil.copy2(source / name, moved / name)
         shutil.copytree(source / 'dist', moved / 'dist')
         files = {name: file['data'] for name, file in self.repo.files(self.id).items()}

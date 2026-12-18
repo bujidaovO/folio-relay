@@ -46,3 +46,16 @@ def default_data_directory():
     if portable.is_dir() or not getattr(sys, 'frozen', False):
         return portable
     return Path.home() / 'Documents' / '项目札记' / '项目资料'
+
+
+def agent_command(directory, project_id):
+    """Build a copyable command for the actual data root, including spaces."""
+    import shlex
+    if sys.platform == 'win32':
+        # The Windows GUI binary has no console streams. Use the loopback API.
+        return None
+    if getattr(sys, 'frozen', False):
+        entry = [sys.executable, 'agent']
+    else:
+        entry = ['python3', str(resource_directory() / 'agent_cli.py')]
+    return shlex.join([*entry, 'get-context', project_id, '--data-dir', str(directory)])

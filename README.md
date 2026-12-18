@@ -104,6 +104,7 @@ python build_app.py
 | --- | --- |
 | `desktop.py` | 原生窗口、应用生命周期、系统对话框及资料选择 |
 | `local_server.py` | 本机 HTTP 接口与静态资源 |
+| `agent_cli.py` / `operations.py` | 离线命令行和与本机接口共用的 Agent 操作 |
 | `storage.py` | 通用 JSON 校验、保存、版本检查、备份和归档 |
 | `app_paths.py` / `platform_support.py` | 路径定位与系统差异 |
 | `dist/` | 页面、日夜配色与外观切换、角色读取清单和给人的使用说明 |
@@ -119,6 +120,19 @@ python build_app.py
 每个项目的“正在使用文件”保存项目概况 `project.json`、目标 `roadmap.json`、当前周 `current/` 及正式历史周 `history/`。“备份资料”保存该项目的旧副本，按用途和时间分类，由使用者手动清理，不自动删除。
 
 项目的技术限制、协作规则和角色职责来自它自己的 JSON。软件的开发约定不决定被管理项目的业务要求。格式及写入时机见 [记录读写说明](记录读写说明.md)。
+
+### 给外部 Agent 接入
+
+从 v1.2.0 起，打开“协作说明 → Agent 接口 → 复制接入说明”，交给同一台电脑上的外部 Agent。Mac 应用包含命令入口，退出窗口后仍可使用。源码命令仅需 Python 标准库。以下示例使用虚构项目。
+
+```sh
+python3 agent_cli.py get-context demo --role writer --data-dir "资料根目录"
+python3 agent_cli.py add-report demo --dry-run --data-dir "资料根目录" < request.json
+```
+
+`get-context` 返回当日接续内容和版本。管理者可以独立调用 `add-report`、`advance-day`、`update-project` 和 `update-rules`。写入命令从标准输入接收 JSON，预演加 `--dry-run`。应用运行时同样的操作可通过本机 `/api/projects/<ID>/agent/<操作名>` 访问。请求示例、字段范围、版本冲突及预演方法见 [Agent 接口](记录读写说明.md#agent-接口)。
+
+### 通用文件接口
 
 单文件接口从“正在使用文件”目录起算相对文件名：
 
