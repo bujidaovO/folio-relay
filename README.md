@@ -4,6 +4,14 @@
 
 应用提供存储与展示，不内置 agent，不设置登录，也不依赖云端服务。不同项目的工作方式、角色和内容保存在各自资料中。
 
+## 版本记录
+
+| 版本 | 主要变化 | 代码 |
+| --- | --- | --- |
+| [v2.0.0](https://github.com/bujidaovO/folio-relay/releases/tag/v2.0.0) | 可一键检查资料。单个项目或历史周出错时，其他记录仍可用。换周前检查冲突，整包导入导出支持 100 MB，Agent 默认精简已失效信息。 | [与 v1.2.1 对比](https://github.com/bujidaovO/folio-relay/compare/v1.2.1...v2.0.0) |
+| [v1.2.1](https://github.com/bujidaovO/folio-relay/tree/v1.2.1) | 防止把 HTTP 预演误当成正式写入，保护已定稿的周记录。 | [与 v1.2.0 对比](https://github.com/bujidaovO/folio-relay/compare/v1.2.0...v1.2.1) |
+| [v1.2.0](https://github.com/bujidaovO/folio-relay/tree/v1.2.0) | 开放本机 Agent 接口，支持接续读取、交接去重、版本检查和写入预演。 | [查看源码](https://github.com/bujidaovO/folio-relay/tree/v1.2.0) |
+
 ## 工程与个人资料分开
 
 本仓库只包含通用软件工程。真实项目、备份、用户设置、私人开发笔记和真实截图独立保存，不参与源码提交或应用打包。新取得的源码从空项目开始，不附带任何人的学习记录。
@@ -25,6 +33,18 @@
 ## 使用应用
 
 Mac 上双击构建得到的 `项目札记.app`，可在独立窗口操作，不需要另外安装 Python。关闭窗口时会结束应用自己启动的本地服务。
+
+Windows x64 可从 [GitHub Releases](https://github.com/bujidaovO/folio-relay/releases) 下载对应版本的 `Windows-x64.zip` 便携包。解压整个文件夹，保留 `_internal`，双击 `项目札记.exe`。桌面窗口需要 Microsoft WebView2 Runtime，便携包已包含 Python。
+
+### Windows 更新与核对
+
+1. 在旧版“资料 → 打开资料文件夹”确认资料根目录，退出旧版。将新版解压到空目录，保留旧程序和原资料，尤其留意旧程序目录里面的“项目资料”。
+2. 运行新程序，核对窗口标题里的版本号。若项目列表与原来不同，用“资料 → 选择资料目录…”选中原来包含 `projects` 的目录。原有 JSON 无需转换。
+3. 核对当前周日和最近一条交接，再运行“本地资料 → 检查资料完整性”。检查只报告发现的问题。确认后可移除旧程序，保留资料和备份。
+
+Windows 的目录及外观偏好保存在 `%LOCALAPPDATA%\项目札记\settings.json`。Agent 在应用运行期间可用本机 HTTP 接口，离线命令行请从源码运行 `python agent_cli.py`。
+
+### 日常使用
 
 日常使用直接打开程序；下文的源码运行与构建面向开发维护，`scripts/` 里的脚本只用于从源码生成程序。
 
@@ -79,7 +99,7 @@ python build_app.py
 | 平台 | 产物 | 验证范围 |
 | --- | --- | --- |
 | macOS | `项目札记.app` | Apple Silicon 已构建和运行；其他架构需分别构建验证 |
-| Windows | `项目札记/项目札记.exe`，保留同目录 `_internal/` | 保留构建入口及平台适配，仍需 Windows 实机构建和验证 |
+| Windows x64 | `项目札记/项目札记.exe`，保留同目录 `_internal/` | `windows-build` 分支在 Windows 上执行后端测试、打包及独立资料目录检查。桌面交互需在目标电脑核对 |
 
 图标的唯一设计源为 `assets/app.svg`；修改后运行 `python assets/create_icon.py`，统一生成 PNG、Mac ICNS、Windows ICO 和应用内的 `dist/brand.svg`。生成器不依赖系统字体，resvg-py 与 Pillow 仅用于开发工具，不进入应用运行依赖。Mac 对外分发时按目标系统要求处理签名与发布验证。
 
@@ -134,6 +154,15 @@ python3 agent_cli.py add-report demo --dry-run --data-dir "资料根目录" < re
 
 从 v1.2.1 起，HTTP 写入网址附带参数会被拒绝。Agent 预演请在 JSON 正文中使用 `"dryRun": true`。周交接已定稿时，若要补记或切换逻辑日，先点“编辑本周交接”，将状态改为“进行中”并保存。
 
+### v2.0.0 的变化
+
+- **减少 Agent 重复阅读的内容。** `get-context` 完整返回待复核标记。已失效标记默认保留 ID、状态、条目和现行说明位置。追溯原因时加 `--flags all` 或使用 `?flags=all`。原始记录和页面中的标记全文都保留。
+- **让当前工作独立于历史文件。** 写入当日交接和推进逻辑日无需逐周检查旧记录。历史周有误时，查看周记录会提示问题文件，其他正常周仍可查看。整项目导出会重新检查正式记录，避免遗漏损坏的历史周。
+- **按需检查全部项目。** 打开“本地资料 → 检查资料完整性”，查看格式、逻辑日、周文件配对和阶段引用问题。检查不会修复或删除文件。已有项目无需迁移。
+- **隔离项目错误。** 某个项目缺少概况或当前周文件时，其他项目仍能使用。修复后重新读取即可。当前项目在编辑期间变得不可用时，需明确选择要切换的项目。
+- **统一资料校验。** 导入、检查和导出都要求历史周早于当前周，周交接定稿时所有逻辑日都已完成或休息。归档前检查全部目标位置，遇到冲突不会写入部分记录。
+- **扩大整项目导入导出容量。** 桌面和浏览器的整项目 JSON 包上限为 100 MB，单份记录仍为 5 MB。超过整包上限时可复制整个项目目录迁移。
+
 ### 通用文件接口
 
 单文件接口从“正在使用文件”目录起算相对文件名：
@@ -141,6 +170,8 @@ python3 agent_cli.py add-report demo --dry-run --data-dir "资料根目录" < re
 - `GET /api/projects/<ID>/files/<文件名>` 获取 JSON 和 ETag。
 - `PUT` 同一路径，提交完整 JSON、`Content-Type: application/json` 和读取到的 `If-Match`。
 - `GET /api/projects/<ID>/locations` 获取当前机器上的实际文件位置。
+- `GET /api/integrity` 只读检查所有项目，返回 `ok`、`projectCount` 和 `issues`。
+- `GET /api/projects/<ID>/export` 在同一文件锁内读取并校验项目，返回可导入的完整正式记录。
 - `POST /api/projects` 创建空项目；`POST /api/import` 导入项目 JSON 包。
 - `POST /api/projects/<ID>/next-week` 在记录满足归档条件后建立下一周。
 

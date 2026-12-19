@@ -5,7 +5,7 @@ from pathlib import Path
 import sys
 
 from app_paths import default_data_directory
-from operations import WRITES, apply_operation, get_context
+from operations import FLAG_MODES, WRITES, apply_operation, get_context
 from storage import MAX_BYTES, Repository
 
 
@@ -16,6 +16,7 @@ def main(argv=None):
     parser.add_argument('--data-dir', type=Path, default=default_data_directory(), help='包含 projects 的资料根目录')
     parser.add_argument('--role', help='读取指定角色职责')
     parser.add_argument('--reports', action='store_true', help='读取当天全部报告')
+    parser.add_argument('--flags', choices=FLAG_MODES, help='默认精简已失效标记，all 读取完整标记')
     parser.add_argument('--dry-run', action='store_true', help='校验标准输入中的写入请求，不保存或备份')
     args = parser.parse_args(argv)
     try:
@@ -25,10 +26,11 @@ def main(argv=None):
         if args.action == 'get-context':
             if args.dry_run:
                 raise ValueError('get-context 只读，无需 --dry-run')
-            result = get_context(repo, args.project_id, role=args.role, reports=args.reports)
+            result = get_context(repo, args.project_id, role=args.role, reports=args.reports,
+                                 flags=args.flags or 'summary')
         else:
-            if args.role is not None or args.reports:
-                raise ValueError('--role 与 --reports 仅用于 get-context')
+            if args.role is not None or args.reports or args.flags is not None:
+                raise ValueError('--role、--reports 和 --flags 仅用于 get-context')
             if sys.stdin.isatty():
                 raise ValueError('请通过标准输入提交一个 JSON 对象，包含 version、week 和 day')
             raw = sys.stdin.buffer.read(MAX_BYTES + 1)

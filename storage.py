@@ -18,6 +18,7 @@ VERSION = 2
 ACTIVE_DIR = '正在使用文件'
 BACKUP_DIR = '备份资料'
 MAX_BYTES = 5_000_000
+MAX_PACKAGE_BYTES = 100_000_000
 STATUSES = {'未完成', '进行中', '已完成', '休息'}
 INFORMATION_FLAG_STATUSES = ('needs_review', 'outdated')
 REPORT_FIELDS = ('completed', 'verification', 'understanding', 'issues', 'codeState', 'nextStep')
@@ -141,7 +142,7 @@ def validate_document(path, data):
             flag_ids.add(flag['id'])
         return data
     match = FILE_RE.fullmatch(path)
-    if not match or data.get('week') != int(match[2]):
+    if not match or not number(data.get('week')) or data['week'] != int(match[2]):
         raise ValueError('周编号必须与 JSON 文件名一致')
     if match[3]:
         if data.get('kind') != 'week-handoff' or data.get('status') not in STATUSES - {'休息'}:
@@ -175,6 +176,19 @@ def encode(data):
     raw = (json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + '\n').encode('utf-8')
     if len(raw) > MAX_BYTES:
         raise ValueError('单份 JSON 不能超过 5 MB')
+    return raw
+
+
+def encode_export(data):
+    """Keep native and HTTP downloads byte-identical and safe to reimport."""
+    files = data.get('files') if isinstance(data, dict) and data.get('schemaVersion') == VERSION else None
+    if not isinstance(files, dict) or 'project.json' not in files:
+        return encode(data)
+    for record in files.values():
+        encode(record)
+    raw = json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(',', ':')).encode('utf-8')
+    if len(raw) > MAX_PACKAGE_BYTES:
+        raise ValueError('整项目 JSON 超过 100 MB，请复制整个项目目录迁移')
     return raw
 
 
@@ -214,14 +228,57 @@ def require_draft_handoff(handoff):
         raise FileExistsError('周交接已定稿。需要修改每日记录或当前进度时，请先将周交接改为“进行中”并保存')
 
 
-def validate_stage_links(files):
-    ids = {s['id'] for s in files.get('roadmap.json', {}).get('stages', [])}
-    for plan in files.get('roadmap.json', {}).get('weeklyPlans', []):
+def validate_week_pair(week, handoff):
+    """Document validation has already matched both week numbers to their filenames."""
+    if handoff['status'] == '已完成' and any(day['status'] not in {'已完成', '休息'} for day in week['days']):
+        raise ValueError('周交接已定稿，但仍有未完成的逻辑日。请先将交接改为“进行中”并核对每日状态')
+
+
+def validate_current_day(week, current):
+    if not any(d['day'] == current['day'] for d in week['days']):
+        raise ValueError('当前 Day 在当前周文件中不存在')
+
+
+def stage_ids(roadmap):
+    return {s['id'] for s in roadmap.get('stages', [])}
+
+
+def validate_week_stage(name, week, ids):
+    if 'stageId' in week and week['stageId'] not in ids:
+        raise ValueError('周目标关联的阶段不存在：' + name)
+
+
+def validate_plan_stages(roadmap):
+    ids = stage_ids(roadmap)
+    for plan in roadmap.get('weeklyPlans', []):
         if 'stageId' in plan and plan['stageId'] not in ids:
             raise ValueError('每周目标关联的阶段不存在：Week ' + str(plan['week']))
-    for name, data in files.items():
-        if data.get('kind') == 'week' and 'stageId' in data and data['stageId'] not in ids:
-            raise ValueError('周目标关联的阶段不存在：' + name)
+
+
+def record_error(error):
+    if isinstance(error, json.JSONDecodeError):
+        return f'JSON 格式错误，请检查第 {error.lineno} 行第 {error.colno} 列附近'
+    if isinstance(error, UnicodeError):
+        return '文字编码有误，请检查 JSON 的 UTF-8 编码'
+    if isinstance(error, FileNotFoundError):
+        return '缺少文件，请核对原件和备份'
+    if isinstance(error, OSError):
+        return '无法读取，请检查文件类型与权限'
+    if isinstance(error, ValueError):
+        return str(error)
+    return 'JSON 字段类型或嵌套层级不正确'
+
+
+class ProjectDataError(ValueError):
+    def __init__(self, issues):
+        self.issues = issues
+        first = issues[0]
+        super().__init__(f"{first['projectId']} / {first['path']} · {first['message']}")
+
+
+def require_complete(issues):
+    if issues:
+        raise ProjectDataError(issues)
 
 
 class Repository:
@@ -256,45 +313,205 @@ class Repository:
 
     def read(self, project_id, name):
         raw = self.path(project_id, name).read_bytes()
+        if len(raw) > MAX_BYTES:
+            raise ValueError('单份 JSON 不能超过 5 MB')
         data = validate_document(name, json.loads(raw))
         return data, etag(raw)
 
-    def files(self, project_id, overrides=None):
-        overrides = overrides or {}
-        project, _ = self.read(project_id, 'project.json')
-        if project['id'] != project_id:
-            raise ValueError('project.json 的 ID 必须与所在目录一致')
-        paths = ['project.json']
-        base = self.path(project_id, 'project.json').parent
-        if (base / 'roadmap.json').exists() or 'roadmap.json' in overrides:
-            paths.append('roadmap.json')
-        current = project['current']['week']
-        paths.extend(p.relative_to(base).as_posix() for p in sorted((base / 'history').glob('week*.json'))
-                     if not FILE_RE.fullmatch(p.relative_to(base).as_posix()) or int(FILE_RE.fullmatch(p.relative_to(base).as_posix())[2]) != current)
-        paths += [f'current/week{current:02}.json', f'current/week{current:02}-handoff.json']
-        result = {}
-        for path in paths:
-            if path in overrides:
-                data = validate_document(path, overrides[path])
+    def _record(self, project_id, name, issues, overrides):
+        """Read one document for a scan, without losing the name on parse errors."""
+        try:
+            if name in overrides:
+                data = validate_document(name, overrides[name])
                 revision = etag(encode(data))
             else:
-                data, revision = self.read(project_id, path)
-            result[path] = {'data': data, 'etag': revision}
-        week = result[f'current/week{current:02}.json']['data']
-        if not any(d['day'] == project['current']['day'] for d in week['days']):
-            raise ValueError('当前 Day 在当前周文件中不存在')
-        for name, file in result.items():
-            if file['data']['kind'] == 'week' and name.replace('.json', '-handoff.json') not in result:
-                raise ValueError('周记录缺少独立周交接：' + name)
-            if file['data']['kind'] == 'week-handoff' and name.replace('-handoff.json', '.json') not in result:
-                raise ValueError('周交接缺少对应周记录：' + name)
-        validate_stage_links({name: file['data'] for name, file in result.items()})
+                data, revision = self.read(project_id, name)
+                # Reject non-portable values (e.g. NaN, lone surrogates) here,
+                # before one malformed file can break the entire HTTP response.
+                encode(data)
+            if name == 'project.json' and data['id'] != project_id:
+                raise ValueError('项目 ID 必须与所在目录一致')
+            return dict(data=data, etag=revision)
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError) as error:
+            issues.append(dict(projectId=project_id, path=name, message=record_error(error)))
+
+    def _current_files(self, project_id, issues, overrides, *, handoff_issues=None):
+        result = {}
+        base = self.path(project_id, 'project.json').parent
+        names = ['project.json']
+        if (base / 'roadmap.json').exists() or 'roadmap.json' in overrides:
+            names.append('roadmap.json')
+        for name in names:
+            record = self._record(project_id, name, issues, overrides)
+            if record:
+                result[name] = record
+        roadmap = result.get('roadmap.json', {}).get('data', {})
+        try:
+            validate_plan_stages(roadmap)
+        except ValueError as error:
+            issues.append(dict(projectId=project_id, path='roadmap.json', message=str(error)))
+        if 'project.json' in result:
+            current = result['project.json']['data']['current']
+            prefix = f"current/week{current['week']:02}"
+            for name in (prefix + '.json', prefix + '-handoff.json'):
+                record = self._record(project_id, name, issues, overrides)
+                if record:
+                    result[name] = record
+            week = result.get(prefix + '.json')
+            if week:
+                try:
+                    validate_current_day(week['data'], current)
+                    validate_week_stage(prefix + '.json', week['data'], stage_ids(roadmap))
+                except ValueError as error:
+                    issues.append(dict(projectId=project_id, path=prefix + '.json', message=str(error)))
+                name = prefix + '-handoff.json'
+                if name in result:
+                    try:
+                        validate_week_pair(week['data'], result[name]['data'])
+                    except ValueError as error:
+                        # The workspace can still offer "reopen handoff" for this specific issue.
+                        target = issues if handoff_issues is None else handoff_issues
+                        target.append(dict(projectId=project_id, path=name, message=str(error)))
         return result
+
+    def _history_index(self, project_id, current, issues):
+        """Check filenames and chronology without loading any historical documents."""
+        base = self.path(project_id, 'project.json').parent
+        history = base / 'history'
+        try:
+            if base.resolve() not in history.resolve().parents:
+                raise ValueError('历史目录超出项目范围')
+            paths = sorted(history.iterdir())
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError, RuntimeError) as error:
+            issues.append(dict(projectId=project_id, path='history', message=record_error(error)))
+            return {}
+        weeks = {}
+        for path in paths:
+            if not path.match('week*.json'):
+                continue
+            name = 'history/' + path.name
+            match = FILE_RE.fullmatch(name)
+            if not match or int(match[2]) < 1:
+                issues.append(dict(projectId=project_id, path=name, message='历史周文件名不符合周编号格式'))
+            elif current is not None and int(match[2]) >= current:
+                issues.append(dict(projectId=project_id, path=name, message=f'历史周编号冲突，必须早于第 {current} 周，请核对归档'))
+            else:
+                weeks.setdefault(int(match[2]), set()).add(match[2])
+        return weeks
+
+    def _history_pairs(self, project_id, files, issues, overrides):
+        """Yield usable pairs newest first. A bad member excludes only its own pair."""
+        current = files['project.json']['data']['current']['week'] if 'project.json' in files else None
+        ids = stage_ids(files.get('roadmap.json', {}).get('data', {}))
+        weeks = self._history_index(project_id, current, issues)
+        for week in sorted(weeks, reverse=True):
+            if len(weeks[week]) > 1:
+                issues.append(dict(projectId=project_id, path='history',
+                                   message=f'同一周出现多个编号写法：{", ".join(sorted(weeks[week]))}'))
+                continue
+            digits = next(iter(weeks[week]))
+            name = f'history/week{digits}.json'
+            handoff = f'history/week{digits}-handoff.json'
+            record = self._record(project_id, name, issues, overrides)
+            summary = self._record(project_id, handoff, issues, overrides)
+            if not record or not summary:
+                continue
+            try:
+                validate_week_stage(name, record['data'], ids)
+            except ValueError as error:
+                issues.append(dict(projectId=project_id, path=name, message=str(error)))
+                continue
+            try:
+                validate_week_pair(record['data'], summary['data'])
+            except ValueError as error:
+                issues.append(dict(projectId=project_id, path=handoff, message=str(error)))
+                continue
+            yield {name: record, handoff: summary}
+
+    def files(self, project_id, overrides=None, *, include_history=True, history_issues=None, handoff_issues=None):
+        """Strict unless the caller explicitly accepts a partial history and its issues."""
+        overrides = overrides or {}
+        issues = []
+        result = self._current_files(project_id, issues, overrides, handoff_issues=handoff_issues)
+        require_complete(issues)
+        if include_history:
+            for pair in self._history_pairs(project_id, result, issues, overrides):
+                result.update(pair)
+            if history_issues is None:
+                require_complete(issues)
+            else:
+                history_issues.extend(issues)
+        return result
+
+    def _projects(self):
+        for folder in sorted(self.projects_dir.iterdir()):
+            if not ID_RE.fullmatch(folder.name):
+                continue
+            try:
+                managed = (folder / ACTIVE_DIR).is_dir() or (folder / BACKUP_DIR).is_dir()
+            except OSError:
+                # Let the per-project scan report the underlying read error.
+                managed = True
+            if managed:
+                yield folder.name
+
+    def _check_current_directory(self, project_id, files, issues):
+        """Catch leftover week files that a strict export would otherwise omit."""
+        base = self.path(project_id, 'project.json').parent
+        directory = base / 'current'
+        if base.resolve() not in directory.resolve().parents:
+            raise ValueError('当前周目录超出项目范围')
+        if not directory.is_dir():
+            return
+        checked = set(files) | {i['path'] for i in issues if i['projectId'] == project_id}
+        for path in sorted(directory.glob('week*.json')):
+            name = 'current/' + path.name
+            if name in checked:
+                continue
+            # Still diagnose broken documents, but we cannot identify leftover weeks
+            # until the project actually tells us which week is current.
+            record = self._record(project_id, name, issues, {})
+            if record and 'project.json' in files:
+                issues.append(dict(projectId=project_id, path=name, message='无法与项目当前周对应，请核对周编号和目录'))
+
+    def _inspect_project(self, project_id, *, collect=False):
+        """Common full validation for diagnostics, staged imports and strict exports."""
+        issues = []
+        files = self._current_files(project_id, issues, {})
+        self._check_current_directory(project_id, files, issues)
+        for pair in self._history_pairs(project_id, files, issues, {}):
+            if collect:
+                files.update(pair)
+        return files, issues
+
+    def check_integrity(self):
+        """Inspect all projects without changing any record, backup or setting."""
+        with self.locked():
+            issues = []
+            projects = list(self._projects())
+            for project_id in projects:
+                try:
+                    _, problems = self._inspect_project(project_id)
+                    issues.extend(problems)
+                except (OSError, ValueError, RuntimeError) as error:
+                    issues.append(dict(projectId=project_id, path='.', message=record_error(error)))
+            return dict(ok=not issues, projectCount=len(projects), issues=issues)
+
+    def export_project(self, project_id):
+        with self.locked():
+            files, issues = self._inspect_project(project_id, collect=True)
+            require_complete(issues)
+            return dict(schemaVersion=VERSION, files={name: item['data'] for name, item in files.items()})
+
+    def export_bytes(self, project_id):
+        return encode_export(self.export_project(project_id))
 
     def locations(self, project_id):
         """Resolve current file locations at read time; never persist machine paths in a copy."""
         with self.locked():
-            files = self.files(project_id)
+            files = self.files(project_id, include_history=False)
             project = files['project.json']['data']
             current = project['current']['week']
             directory = self.project_directory(project_id).resolve()
@@ -311,10 +528,13 @@ class Repository:
             if 'roadmap.json' in files:
                 reading.append(file_location('roadmap', '整体目标与阶段', 'roadmap.json', '规划新周或调整方向时核对长期目标、阶段成果和周规划。'))
             reading.append(file_location('current-week', '本周记录', f'current/week{current:02}.json', '读取本周目标、当前日状态及最新报告，确定准确的下一步。'))
-            previous = [(name, file['data']) for name, file in files.items() if name.startswith('history/') and file['data']['kind'] == 'week-handoff' and file['data']['status'] == '已完成' and file['data']['week'] < current]
-            if previous:
-                name, handoff = max(previous, key=lambda pair: pair[1]['week'])
-                reading.append(file_location('previous-handoff', f"最近完成周交接 · Week {handoff['week']:02}", name, '承接背景、遗留问题和本周起点；当前状态看本周记录。'))
+            issues = []
+            for pair in self._history_pairs(project_id, files, issues, {}):
+                name = next(key for key in pair if key.endswith('-handoff.json'))
+                handoff = pair[name]['data']
+                if handoff['status'] == '已完成' and handoff['week'] < current:
+                    reading.append(file_location('previous-handoff', f"最近完成周交接 · Week {handoff['week']:02}", name, '承接背景、遗留问题和本周起点；当前状态看本周记录。'))
+                    break
             handoff_name = f'current/week{current:02}-handoff.json'
             draft = files[handoff_name]['data']['status'] != '已完成'
             others = [file_location('current-handoff', '本周交接' + ('草稿' if draft else ''), handoff_name, '本周汇总；草稿不代表本周已验收完成。' if draft else '本周已保存的交接汇总。')]
@@ -322,23 +542,45 @@ class Repository:
                 dict(key='active-directory', label=ACTIVE_DIR, path=str(active), note='项目概况、目标、本周记录和历史周；日常交接读取这里。', exists=True, kind='directory'),
                 dict(key='backup-directory', label=BACKUP_DIR, path=str(backups), note='保存前及专项备份，可按需手动清理；不自动删除。', exists=backups.is_dir(), kind='directory', unavailable='尚无备份；下次保存时会创建。')])
             history = active / 'history'
-            if history.is_dir():
+            if history.is_dir() and active in history.resolve().parents:
                 others.append(dict(key='history', label='历史周目录', path=str(history.resolve()), note='往期每日记录与周交接。', exists=True, kind='directory'))
-            return dict(project_id=project_id, project_name=project['name'], project_directory=str(directory), active_directory=str(active), backup_directory=str(backups), current=project['current'], read_only=project.get('readOnly', False), reading_files=reading, other_locations=others)
+            return dict(project_id=project_id, project_name=project['name'], project_directory=str(directory), active_directory=str(active), backup_directory=str(backups), current=project['current'], read_only=project.get('readOnly', False), reading_files=reading, other_locations=others, historyIssues=issues)
 
-    def bundle(self):
+    def bundle(self, *, include_history=True, tolerate_history=False, tolerate_projects=False):
         with self.locked():
             projects = []
-            for folder in sorted(self.projects_dir.iterdir()):
-                if not folder.is_dir() or not ID_RE.fullmatch(folder.name) or not (folder / ACTIVE_DIR / 'project.json').exists():
+            unavailable = []
+            for project_id in self._projects():
+                issues, handoff_issues = [], []
+                try:
+                    files = self.files(project_id, include_history=include_history,
+                                       history_issues=issues if tolerate_history else None,
+                                       handoff_issues=handoff_issues if tolerate_projects else None)
+                except (OSError, ValueError, RuntimeError) as error:
+                    if not tolerate_projects:
+                        raise
+                    if isinstance(error, ProjectDataError):
+                        unavailable.extend(error.issues)
+                    else:
+                        unavailable.append(dict(projectId=project_id, path='.', message=record_error(error)))
                     continue
-                files = self.files(folder.name)
                 meta = files['project.json']['data']
-                projects.append({'id': folder.name, 'name': meta['name'], 'files': files})
+                project = dict(id=project_id, name=meta['name'], files=files)
+                if issues:
+                    project['historyIssues'] = issues
+                if handoff_issues:
+                    project['handoffIssues'] = handoff_issues
+                projects.append(project)
             # Imported real records appear before newly created test projects.
             projects.sort(key=lambda p: not p['files']['project.json']['data'].get('readOnly', False))
-            data = {'schemaVersion': VERSION, 'projects': projects}
+            data = dict(schemaVersion=VERSION, projects=projects, projectPackageMaxBytes=MAX_PACKAGE_BYTES)
+            if unavailable:
+                data['projectIssues'] = unavailable
             return data, etag(json.dumps(data, ensure_ascii=False, sort_keys=True).encode('utf-8'))
+
+    def workspace(self, *, include_history=True):
+        """Only display operations may return partial results, always with diagnostics."""
+        return self.bundle(include_history=include_history, tolerate_history=True, tolerate_projects=True)
 
     def backup(self, project_id, name, raw):
         self.path(project_id, name)
@@ -358,12 +600,17 @@ class Repository:
         validate_document(name, data)
         raw = encode(data)
         meta, _ = self.read(project_id, 'project.json')
+        if meta['id'] != project_id:
+            raise ValueError('project.json 的 ID 必须与所在目录一致')
         if meta.get('readOnly'):
             raise PermissionError('该项目当前为只读；可新建项目试写 JSON')
         path = self.path(project_id, name)
         old = path.read_bytes()
         if expected != etag(old):
             raise FileExistsError('JSON 已被其他窗口或 agent 更新，请重新读取后保存')
+        current_prefix = f"current/week{meta['current']['week']:02}"
+        if name.startswith('current/') and name not in (current_prefix + '.json', current_prefix + '-handoff.json'):
+            raise FileExistsError('周次已变化，请重新读取当前周')
         # The handoff has a separate ETag. It may have been finalized since
         # the editor opened, even when this file's version is still current.
         if data['kind'] == 'week':
@@ -372,20 +619,22 @@ class Repository:
         if name == 'project.json':
             if data['id'] != project_id:
                 raise ValueError('不能通过编辑文件更改项目 ID')
+            if data['current']['week'] != meta['current']['week']:
+                raise ValueError('请通过归档流程换周，不能直接更改当前周编号')
             if data['current'] != meta['current']:
-                handoff, _ = self.read(project_id, f"current/week{meta['current']['week']:02}-handoff.json")
+                handoff, _ = self.read(project_id, current_prefix + '-handoff.json')
                 require_draft_handoff(handoff)
-            week, _ = self.read(project_id, f"current/week{data['current']['week']:02}.json")
-            if not any(d['day'] == data['current']['day'] for d in week['days']):
-                raise ValueError('所选当前 Day 不存在')
-        elif name == f"current/week{meta['current']['week']:02}.json":
-            if not any(d['day'] == meta['current']['day'] for d in data['days']):
-                raise ValueError('不能删除当前逻辑日')
-        if name.endswith('-handoff.json') and data['status'] == '已完成':
+            week, _ = self.read(project_id, current_prefix + '.json')
+            validate_current_day(week, data['current'])
+        elif name == current_prefix + '.json':
+            validate_current_day(data, meta['current'])
+            if 'stageId' in data:
+                roadmap, _ = self.read(project_id, 'roadmap.json')
+                validate_week_stage(name, data, stage_ids(roadmap))
+        if name.endswith('-handoff.json'):
             week, _ = self.read(project_id, name.replace('-handoff.json', '.json'))
-            if any(day['status'] not in {'已完成', '休息'} for day in week['days']):
-                raise ValueError('本周仍有未完成或进行中的逻辑日，周交接请保存为草稿')
-        if name == 'roadmap.json' or data['kind'] == 'week':
+            validate_week_pair(week, data)
+        if name == 'roadmap.json' or name.startswith('history/'):
             self.files(project_id, overrides={name: data})
         if dry_run or old == raw:
             return expected
@@ -400,32 +649,24 @@ class Repository:
         files.setdefault('roadmap.json', blank_roadmap())
         meta = validate_document('project.json', files['project.json'])
         project_id = meta['id']
-        for name, data in files.items():
-            self.path(project_id, name)
-            validate_document(name, data)
-            if data['kind'] == 'week' and name.replace('.json', '-handoff.json') not in files:
-                raise ValueError('每份周记录都需要独立的周交接 JSON')
-            if data['kind'] == 'week-handoff' and name.replace('-handoff.json', '.json') not in files:
-                raise ValueError('周交接缺少对应周记录')
-        validate_stage_links(files)
-        current = meta['current']
-        week_path = f"current/week{current['week']:02}.json"
-        handoff_path = f"current/week{current['week']:02}-handoff.json"
-        if week_path not in files or handoff_path not in files or not any(d['day'] == current['day'] for d in files[week_path]['days']):
-            raise ValueError('导入内容缺少当前周、周交接或当前 Day')
         with self.locked():
-            target = self.projects_dir / project_id
-            if target.exists():
+            target = self.project_directory(project_id)
+            if os.path.lexists(target):
                 raise FileExistsError('项目 ID 已存在；导入不会覆盖已有项目')
-            staging = Path(tempfile.mkdtemp(prefix='.import-', dir=self.projects_dir))
-            try:
+            # Validate the exact bytes and filenames that would be installed.
+            # The private staging root is on the same volume and never enumerated as a project.
+            with tempfile.TemporaryDirectory(prefix='.import-', dir=self.projects_dir) as directory:
+                staged = Repository(directory)
                 for name, data in files.items():
-                    atomic_write(staging / ACTIVE_DIR / name, encode(data))
-                (staging / BACKUP_DIR).mkdir()
-                os.replace(staging, target)
-            finally:
-                if staging.exists():
-                    shutil.rmtree(staging)
+                    path = staged.path(project_id, name)
+                    if path.exists():
+                        raise ValueError('导入文件名重复：' + name)
+                    atomic_write(path, encode(data))
+                _, issues = staged._inspect_project(project_id)
+                require_complete(issues)
+                incoming = staged.project_directory(project_id)
+                (incoming / BACKUP_DIR).mkdir()
+                os.rename(incoming, target)
         return project_id
 
     def create(self, name):
@@ -438,41 +679,75 @@ class Repository:
 
     def next_week(self, project_id):
         with self.locked():
-            meta, _ = self.read(project_id, 'project.json')
+            files = self.files(project_id, include_history=False)
+            meta = files['project.json']['data']
             if meta.get('readOnly'):
                 raise PermissionError('只读项目不能推进进度')
             old_week = meta['current']['week']
             prefix = f'week{old_week:02}'
-            week, _ = self.read(project_id, 'current/' + prefix + '.json')
-            handoff, _ = self.read(project_id, 'current/' + prefix + '-handoff.json')
-            if any(d['status'] not in {'已完成', '休息'} for d in week['days']):
-                raise ValueError('本周还有未完成或进行中的逻辑日')
+            week = files['current/' + prefix + '.json']['data']
+            handoff = files['current/' + prefix + '-handoff.json']['data']
             if handoff['status'] != '已完成':
-                raise ValueError('请先完成本周周交接')
+                raise ValueError('请先完成本周所有逻辑日并定稿周交接')
             new_week = old_week + 1
             if not number(new_week):
                 raise ValueError('周编号超出范围')
-            new_files = {
-                f'current/week{new_week:02}.json': blank_week(new_week),
-                f'current/week{new_week:02}-handoff.json': blank_handoff(new_week)}
-            for name, data in new_files.items():
-                path = self.path(project_id, name)
-                if path.exists() and path.read_bytes() != encode(data):
-                    raise FileExistsError('下一周文件已有内容，未覆盖')
+
+            # Check chronology against the proposed state, without reading older weeks.
+            issues = []
+            index = self._history_index(project_id, new_week, issues)
+            if issues:
+                first = issues[0]
+                raise FileExistsError(f"{first['path']} · {first['message']}，未归档")
+            if index.get(old_week, set()) - {f'{old_week:02}'}:
+                raise FileExistsError('历史目录已有同周的其他编号写法，未归档')
+            project_path = self.path(project_id, 'project.json')
+            old_paths = [self.path(project_id, 'current/' + prefix + suffix)
+                         for suffix in ('.json', '-handoff.json')]
             week['status'] = '已完成'
-            for suffix in ['.json', '-handoff.json']:
-                old_path = self.path(project_id, 'current/' + prefix + suffix)
-                history = self.path(project_id, 'history/' + prefix + suffix)
-                raw = encode(week) if suffix == '.json' else old_path.read_bytes()
-                if history.exists() and history.read_bytes() != raw:
-                    raise FileExistsError('历史周文件已存在且内容不同，未覆盖')
-                atomic_write(history, raw)
-            for name, data in new_files.items():
-                atomic_write(self.path(project_id, name), encode(data))
-            old_project = self.path(project_id, 'project.json').read_bytes()
+            targets = {
+                'history/' + prefix + '.json': encode(week),
+                'history/' + prefix + '-handoff.json': old_paths[1].read_bytes(),
+                f'current/week{new_week:02}.json': encode(blank_week(new_week)),
+                f'current/week{new_week:02}-handoff.json': encode(blank_handoff(new_week))}
+            # Allow an exact match from an interrupted attempt, never replace different data.
+            pending = {}
+            for name, raw in targets.items():
+                path = self.path(project_id, name)
+                if not os.path.lexists(path):
+                    pending[path] = raw
+                elif path.is_symlink() or not path.is_file() or path.read_bytes() != raw:
+                    raise FileExistsError(name + ' 已有其他内容，未归档')
+            for path in old_paths[0].parent.glob('week*.json'):
+                if path not in old_paths and 'current/' + path.name not in targets:
+                    raise FileExistsError('当前周目录还有其他周文件，未归档：' + path.name)
             meta['current'] = {'week': new_week, 'day': 1}
-            self.backup(project_id, 'project.json', old_project)
-            atomic_write(self.path(project_id, 'project.json'), encode(meta))
-            for suffix in ['.json', '-handoff.json']:
-                self.path(project_id, 'current/' + prefix + suffix).unlink()
-        return new_week
+            updated = encode(meta)
+            self.backup(project_id, 'project.json', project_path.read_bytes())
+            self._commit_archive(project_path, old_paths, pending, updated)
+            return new_week
+
+    @staticmethod
+    def _commit_archive(project_path, old_paths, pending, updated):
+        """Commit progress last. Undo only changes made by this attempt on failure."""
+        created = []
+        moved = []
+        staging = Path(tempfile.mkdtemp(prefix='.archive-', dir=project_path.parent))
+        try:
+            for path, raw in pending.items():
+                atomic_write(path, raw)
+                created.append(path)
+            for path in old_paths:
+                held = staging / path.name
+                os.replace(path, held)
+                moved.append((path, held))
+            atomic_write(project_path, updated)
+        except BaseException:
+            # If restoration itself fails, keep the original files in staging for recovery.
+            for path, held in reversed(moved):
+                os.replace(held, path)
+            for path in reversed(created):
+                path.unlink()
+            staging.rmdir()
+            raise
+        shutil.rmtree(staging, ignore_errors=True)

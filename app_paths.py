@@ -4,6 +4,8 @@ import os
 from pathlib import Path
 import sys
 
+APP_VERSION = '2.0.0'
+
 
 def resource_directory():
     return Path(__file__).resolve().parent

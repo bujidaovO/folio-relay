@@ -13,6 +13,8 @@ const folds=new Map();
 const roleScenes=new Map();
 const locationCache=new Map();
 let locationRequest=0,collaborationRequest=0;
+const needsHistory=()=>['#goals','#weeks','#history','#handoff'].includes(location.hash);
+let loadedHistory=false;
 const entry=()=>workspace.projects.find(p=>p.id===active);
 const meta=()=>entry()?.files['project.json'].data;
 const allWeeks=()=>Object.entries(entry()?.files||{}).filter(([,f])=>f.data.kind==='week').map(([path,f])=>({path,...f})).sort((a,b)=>b.data.week-a.data.week);
@@ -44,16 +46,17 @@ function toast(message){$('#toast').textContent=message;$('#toast').classList.ad
 function storageStatus(message,error=false){$('#storage-status').textContent=message;$('#storage-status').classList.toggle('error',error);}
 async function api(path,options={}){const response=await fetch(path,options);const result=await response.json();if(!response.ok)throw Error(result.error||'本地资料操作失败');return {data:result,etag:response.headers.get('ETag')};}
 async function load(quiet=false){
-  const requested=bundleEtag;
-  const response=await fetch('/api/workspace',{cache:'no-store',headers:quiet&&bundleEtag?{'If-None-Match':bundleEtag}:{}});
+  const requested=bundleEtag,withHistory=needsHistory(),sameScope=withHistory===loadedHistory;
+  const response=await fetch('/api/workspace'+(withHistory?'':'?history=skip'),{cache:'no-store',headers:quiet&&sameScope&&bundleEtag?{'If-None-Match':bundleEtag}:{}});
   if(response.status===304){storageStatus('已连接本地 JSON');return;}
   const data=await response.json();if(!response.ok)throw Error(data.error||'无法读取 JSON');
   if(data.schemaVersion!==2||!Array.isArray(data.projects))throw Error('本地资料结构不是版本 2');
-  if(quiet&&(saving||$('#modal').open||requested!==bundleEtag))return;
-  workspace=data;bundleEtag=response.headers.get('ETag');
-  if(!entry())active=workspace.projects[0]?.id||'';
+  if(withHistory!==needsHistory()||quiet&&(saving||$('#modal').open||requested!==bundleEtag))return;
+  workspace=data;bundleEtag=response.headers.get('ETag');loadedHistory=withHistory;
+  // If the selected project becomes unreadable, don't silently redirect edits to another one.
+  if(!entry()&&!data.projectIssues?.some(issue=>issue.projectId===active))active=workspace.projects[0]?.id||'';
   if(meta()&&!weekEntry())selectedWeek=meta().current.week;
-  storageStatus('已连接本地 JSON');render();if(quiet)toast('已读取文件中的新记录');
+  storageStatus('已连接本地 JSON');render();if(quiet&&sameScope)toast('已读取文件中的新记录');
 }
 async function saveFile(path,data,expected){
   saving=true;storageStatus('正在保存 JSON…');
@@ -73,16 +76,37 @@ function route(target,week=null){if(week!==null)selectedWeek=Number(week);const 
 function foldAttrs(key,initial=false,week=selectedWeek){const full=JSON.stringify([active,page,week,key]);return `data-fold="${e(full)}" ${folds.has(full)?folds.get(full)?'open':'':initial?'open':''}`;}
 function plain(value){return e(value||'尚未记录').replace(/\n/g,'<br>');}
 function goals(items){return items.length?`<ol class="goals">${items.map(goal=>`<li>${e(goal)}</li>`).join('')}</ol>`:'<p class="muted">尚未填写目标</p>';}
+function historyNotice(issues=[]){
+  const notice=$('#history-notice');
+  notice.hidden=!issues.length;
+  notice.innerHTML=issues.length?`<span>部分历史周暂未显示，当前周仍可使用。<br><code>${e(issues[0].path)}</code> · ${e(issues[0].message)}</span>${button('检查资料完整性','check-integrity')}`:'';
+}
+function projectNotice(issues=[]){
+  const notice=$('#project-notice');
+  notice.hidden=!issues.length;
+  const count=new Set(issues.map(issue=>issue.projectId)).size;
+  notice.innerHTML=issues.length?`<span>${count} 个项目暂时无法打开。<br><code>${e(issues[0].projectId)} / ${e(issues[0].path)}</code> · ${e(issues[0].message)}</span>${button('检查资料完整性','check-integrity')}`:'';
+}
 function render(){
   const aliases={requirements:'week',changes:'week',structure:'overview',context:'overview',history:'weeks',handoff:'weeks'};
   const hash=location.hash.slice(1);page=aliases[hash]|| (titles[hash]?hash:'overview');
-  $('#project-select').innerHTML=workspace.projects.map(p=>`<option value="${e(p.id)}" ${p.id===active?'selected':''}>${e(p.name)}</option>`).join('');
+  const unavailable=!entry()&&workspace.projectIssues?.length;
+  const prompt=unavailable?`<option disabled selected>${workspace.projects.length?'请选择其他项目':'暂无可用项目'}</option>`:'';
+  $('#project-select').innerHTML=prompt+workspace.projects.map(p=>`<option value="${e(p.id)}" ${p.id===active?'selected':''}>${e(p.name)}</option>`).join('');
+  $('#project-select').disabled=!workspace.projects.length;
+  projectNotice(workspace.projectIssues);
   $('#nav').innerHTML=Object.entries(titles).map(([id,title])=>`<a href="#${id}" data-nav="${id}" class="${page===id?'active':''}">${title}</a>`).join('');
   $('#breadcrumb').textContent=meta()?.name||'本地项目';$('#page-title').textContent=titles[page];$('#page-actions').innerHTML='';
   const showLock=meta()&&['overview','week','weeks'].includes(page)&&currentWeekFinal();
   $('#notice').hidden=!meta()?.readOnly&&!showLock;
-  $('#notice').innerHTML=meta()?.readOnly?'只读试用项目':showLock
-    ?'本周交接已定稿。要补记或调整进度，请先将周交接改为“进行中”并保存。'+button('编辑本周交接','edit-current-handoff') : '';
+  const conflict=entry()?.handoffIssues?.[0]?.message;
+  $('#notice').innerHTML=meta()?.readOnly?(conflict?'只读项目 · '+e(conflict):'只读试用项目'):showLock
+    ?(conflict?e(conflict):'本周交接已定稿。要补记或调整进度，请先将周交接改为“进行中”并保存。')+button('编辑本周交接','edit-current-handoff') : '';
+  historyNotice(entry()?.historyIssues);
+  if(unavailable){
+    $('#view').innerHTML=`<div class="card empty"><h2>${workspace.projects.length?'请切换到可用项目':'目前没有可打开的项目'}</h2><p>原有资料已保留。请检查问题文件，修复后重新读取。</p>${button('重新读取本地文件','reload')}</div>`;
+    return;
+  }
   if(!meta()){$('#view').innerHTML=`<div class="card empty"><h2>开始一个本地项目</h2><p>计划、日交接和周交接都保存为 JSON 文件。</p>${button('新建项目','new-project',true)}</div>`;return;}
   if(!weekEntry())selectedWeek=meta().current.week;
   ({overview:renderOverview,goals:renderGoals,week:renderWeek,weeks:renderWeeks,collaboration:renderCollaboration,locations:renderLocations})[page]();
@@ -94,6 +118,7 @@ async function renderCollaboration(){
     const result=await api(`/api/projects/${id}/locations`);
     if(active!==id||page!=='collaboration'||request!==collaborationRequest)return;
     locationCache.set(id,result.data);
+    historyNotice(result.data.historyIssues);
     $('#page-actions').innerHTML=button('Agent 接口','agent-access');
     $('#view').innerHTML=`<p class="collaboration-intro">选好角色和本次场景，文件清单会标明必读、按需、用途与读取时机。</p>${roles.length?`<div class="role-list">${roles.map(role=>{
       const plan=ReadingPlan.build(role,result.data,roleScenes.get(JSON.stringify([id,role.id])));
@@ -114,8 +139,8 @@ async function roleContext(id){
   return {p,role,plan:ReadingPlan.build(role,result.data,sceneId),access:ReadingPlan.agentAccess(result.data,location.origin,role.id)};
 }
 async function copyRolePaths(id){
-  const {plan}=await roleContext(id);
-  return copyText(ReadingPlan.fileList(plan),'文件用途与位置已复制');
+  const {plan,access}=await roleContext(id);
+  return copyText([ReadingPlan.fileList(plan),access.warning].filter(Boolean).join('\n'),'文件用途与位置已复制');
 }
 async function copyRole(id){
   const {p,role,plan,access}=await roleContext(id);
@@ -128,6 +153,7 @@ function showAgentAccess(){
     <p>同机 Agent 可用以下任一方式读取「${e(data.project_name)}」的当前任务、最新交接和版本。</p>
     ${access.command?row('命令行 · 关闭应用后仍可用',access.command,'copy-agent-command'):''}
     ${row('本机 HTTP · 应用运行时可用',access.url,'copy-agent-url')}
+    <p>${e(access.flags)}</p>
     <p class="muted">${e(access.limits)}${data.read_only?'':'写入前可先预演，确认要更新的文件。'}</p>
     <div class="role-actions">${button('复制接入说明','copy-agent-access',true)}${button('打开记录读写说明','open-location:agent-guide')}</div>
     <p class="agent-feedback" role="status"></p></section>`);
@@ -157,6 +183,7 @@ function locationRow(item){
   return `<article class="location-row" data-location="${e(item.key)}"><div class="location-description"><h3>${e(item.label)}${priority}</h3><p>用途：${e(item.note)}</p>${item.requirement==='按需'?`<p class="reading-when">何时读：${e(item.when)}</p>`:''}</div><div class="location-path-line">${item.path?`<code>${e(item.path)}</code>`:''}${item.exists?`<div class="location-buttons">${button(item.kind==='directory'?'打开文件夹':'打开文件','open-location:'+item.key)}${button('复制路径','copy-location:'+item.key)}</div>`:`<span class="muted">${e(item.unavailable||'目前不存在')}</span>`}</div></article>`;
 }
 function paintLocations(data){
+  historyNotice(data.historyIssues);
   $('#page-actions').innerHTML=button('刷新位置','refresh-locations')+button('复制交接路径','copy-handoff-paths',true);
   const previous=data.reading_files.some(item=>item.key==='previous-handoff');
   const folders=data.other_locations.filter(item=>['active-directory','backup-directory'].includes(item.key));
@@ -175,7 +202,7 @@ async function openLocation(key){
 function copyHandoffPaths(){
   const data=locationData();
   const value=`请从以下现有文件接续项目「${data.project_name}」：\n\n${data.reading_files.map((item,index)=>`${index+1}. ${item.label}\n${item.path}\n${item.note}`).join('\n\n')}\n\n当前状态以本周最新确认记录为准，上周交接提供承接背景。${data.read_only?'\n该项目当前设为只读试用。':''}`;
-  return copyText(value,'交接读取路径已复制');
+  return copyText([value,ReadingPlan.agentAccess(data,location.origin).warning].filter(Boolean).join('\n'),'交接读取路径已复制');
 }
 function renderOverview(){
   const p=meta(),day=currentDay(),week=currentWeek().data;
@@ -311,9 +338,9 @@ function showProjectContext(){
 }
 function handoffContent(h,current){
   const draft=h.data.status!=='已完成',canEdit=!meta().readOnly&&current;
-  return `<div class="week-tools">${button('复制 JSON','copy-handoff')}${button('导出周交接 JSON','download-handoff')}${canEdit?button('编辑周交接','edit-handoff',true):''}</div>${draft?'<p class="draft-note">本周尚未结束，这份草稿不代表阶段验收已完成。</p>':''}<div class="handoff-document">${Object.entries(handoffFields).filter(([key])=>h.data[key]).map(([key,title])=>`<section><h2>${title}</h2><p>${plain(h.data[key])}</p></section>`).join('')||'<p class="muted">尚未整理周交接。它应汇总本周成果、当前状态、遗留问题和下周起点。</p>'}</div>${canEdit?`<div class="next-week">${button('归档本周并开始下一周','next-week')}</div>`:''}`;
+  return `<div class="week-tools">${button('复制 JSON','copy-handoff')}${button('导出周交接 JSON','download-handoff')}${canEdit?button('编辑周交接','edit-handoff',true):''}</div>${draft?'<p class="draft-note">本周尚未结束，这份草稿不代表阶段验收已完成。</p>':''}<div class="handoff-document">${Object.entries(handoffFields).filter(([key])=>h.data[key]).map(([key,title])=>`<section><h2>${title}</h2><p>${plain(h.data[key])}</p></section>`).join('')||'<p class="muted">尚未整理周交接。它应汇总本周成果、当前状态、遗留问题和下周起点。</p>'}</div>${canEdit&&!entry().handoffIssues?.length?`<div class="next-week">${button('归档本周并开始下一周','next-week')}</div>`:''}`;
 }
-function modal(title,html,onSubmit=null,submitLabel='保存'){const dialog=$('#modal');$('#modal-title').textContent=title;$('#modal-body').innerHTML=html;$('#modal-actions').innerHTML=button('关闭','close')+(onSubmit?`<button type="submit" class="primary">${submitLabel}</button>`:'');$('#modal-form').onsubmit=async event=>{event.preventDefault();if(!onSubmit||saving)return;const submit=event.submitter;if(submit)submit.disabled=true;try{await onSubmit(Object.fromEntries(new FormData(event.currentTarget)));}catch(error){toast(error.message);}finally{if(submit)submit.disabled=false;}};$('#save-error').hidden=true;dialog.showModal();}
+function modal(title,html,onSubmit=null,submitLabel='保存'){const dialog=$('#modal');$('#modal-title').textContent=title;$('#modal-body').innerHTML=html;$('#modal-actions').innerHTML=button('关闭','close')+(onSubmit?`<button type="submit" class="primary">${submitLabel}</button>`:'');$('#modal-form').onsubmit=async event=>{event.preventDefault();if(!onSubmit||saving)return;const submit=event.submitter;if(submit)submit.disabled=true;try{await onSubmit(Object.fromEntries(new FormData(event.currentTarget)));}catch(error){$('#save-error').textContent=error.message;$('#save-error').hidden=false;}finally{if(submit)submit.disabled=false;}};$('#save-error').hidden=true;dialog.showModal();}
 function field(title,name,value='',area=false,required=false){return `<label class="field">${title}${area?`<textarea name="${name}" ${required?'required':''}>${e(value)}</textarea>`:`<input name="${name}" value="${e(value)}" ${required?'required':''}>`}</label>`;}
 function statusField(status,includeRest=true){return `<label class="field">状态<select name="status">${(includeRest?['未完成','进行中','已完成','休息']:['未完成','进行中','已完成']).map(s=>`<option ${s===status?'selected':''}>${s}</option>`).join('')}</select></label>`;}
 const lines=value=>value.split('\n').map(s=>s.trim()).filter(Boolean);
@@ -336,13 +363,61 @@ function addReport(dayNumber){
 function editHandoff(week=selectedWeek){if(!editable())return;const h=handoffEntry(week);modal(`${weekName(week)} · 编辑周交接`,`${statusField(h.data.status,false)}${Object.entries(handoffFields).map(([key,title])=>field(title,key,h.data[key],true)).join('')}`,async values=>{if(values.status==='休息')throw Error('周交接请使用未完成、进行中或已完成');const data={...h.data,...values};if(await saveFile(h.path,data,h.etag)){$('#modal').close();toast('周交接 JSON 已保存');}});}
 async function setCurrent(day){if(!editable())return;const f=entry().files['project.json'];if(await saveFile('project.json',{...f.data,current:{week:selectedWeek,day:Number(day)}},f.etag))toast('当前逻辑日已更新');}
 function newProject(){modal('新建本地项目',field('项目名称','name','',false,true),async values=>{const result=await api('/api/projects',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(values)});active=result.data.id;selectedWeek=1;await load();$('#modal').close();route('overview');toast('已创建项目与第一周 JSON');},'创建');}
-async function download(data,name){try{if(window.pywebview?.api){const result=await window.pywebview.api.save_json(name,data);if(result.saved)toast('JSON 已导出');return;}const url=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)+'\n'],{type:'application/json'}));const anchor=document.createElement('a');anchor.href=url;anchor.download=name;anchor.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}catch(error){toast('导出未完成：'+error.message);}}
+function downloadBlob(blob,name){
+  const url=URL.createObjectURL(blob),anchor=document.createElement('a');
+  anchor.href=url;anchor.download=name;anchor.click();
+  setTimeout(()=>URL.revokeObjectURL(url),1000);
+}
+async function download(data,name){
+  try{
+    if(window.pywebview?.api){
+      const result=await window.pywebview.api.save_json(name,data);
+      if(result.saved)toast('JSON 已导出');
+    }else downloadBlob(new Blob([JSON.stringify(data,null,2)+'\n'],{type:'application/json'}),name);
+  }catch(error){toast('导出未完成：'+error.message);}
+}
 async function copyJson(data){return copyText(JSON.stringify(data,null,2),'JSON 已复制');}
-function exportProject(){download({schemaVersion:2,files:Object.fromEntries(Object.entries(entry().files).map(([path,f])=>[path,f.data]))},active+'-project.json');}
-function dataTools(){modal('本地 JSON 资料',`<p>每个项目独立存放，分为“正在使用文件”和“备份资料”。具体路径见“文件位置”；JSON 导出只包含正式记录。</p><div class="button-stack">${button('新建项目','new-project')}${meta()?button('导出当前项目 JSON','export-project'):''}${button('导入项目 JSON','import')}${button('重新读取本地文件','reload')}</div>`);}
+async function exportProject(){
+  // The current screen may intentionally omit history. Export a fresh, strict snapshot.
+  const id=active;
+  try{
+    $('#save-error').hidden=true;
+    if(window.pywebview?.api?.export_project){
+      const result=await window.pywebview.api.export_project(id);
+      if(result.saved)toast('JSON 已导出');
+      return;
+    }
+    const response=await fetch(`/api/projects/${id}/export`);
+    if(!response.ok)throw Error((await response.json()).error);
+    downloadBlob(await response.blob(),id+'-project.json');
+  }catch(error){
+    $('#save-error').hidden=false;
+    $('#save-error').textContent='未导出项目。'+error.message;
+  }
+}
+async function checkIntegrity(){
+  modal('检查资料完整性','<p id="integrity-progress" role="status">正在检查所有项目的当前记录和历史周…</p>');
+  const progress=$('#integrity-progress');
+  try{
+    const {data}=await api('/api/integrity');
+    if(progress!==$('#integrity-progress'))return;
+    const names=new Map(workspace.projects.map(p=>[p.id,p.name]));
+    const summary=data.ok?'未发现文件格式或关联问题。':`发现 ${data.issues.length} 处问题。`;
+    const list=data.issues.map(issue=>`<li><strong>${e(names.get(issue.projectId)||issue.projectId)}</strong>
+      <code>projects/${e(issue.projectId)}/正在使用文件/${e(issue.path)}</code><p>${e(issue.message)}</p></li>`).join('');
+    $('#modal-body').innerHTML=`<p role="status">已检查 ${data.projectCount} 个项目。${summary}</p>
+      ${list?`<ul class="integrity-issues">${list}</ul><p>请在对应项目的“正在使用文件”中核对原件，必要时对照备份。修正后可重新检查。</p>`:''}
+      <p class="muted">检查范围包括项目概况、已有目标、当前周和历史周。未检查备份，未修改资料。</p>
+      <div class="button-stack">${button('重新检查','check-integrity')}${button('重新读取本地文件','reload')}</div>`;
+  }catch(error){
+    if(progress===$('#integrity-progress'))progress.textContent='检查未完成。'+error.message;
+  }
+}
+function dataTools(){modal('本地 JSON 资料',`<p>每个项目独立存放，分为“正在使用文件”和“备份资料”。具体路径见“文件位置”。JSON 导出只包含正式记录。</p><div class="button-stack">${button('检查资料完整性','check-integrity')}${button('重新读取本地文件','reload')}${meta()?button('导出当前项目 JSON','export-project'):''}${button('导入项目 JSON','import')}${button('新建项目','new-project')}</div>`);}
 function nextWeek(){if(!editable())return;modal('归档本周并开始下一周',`<p>本周所有工作日和周交接均须完成。归档后保留完整日记录和独立周交接，再创建新的 Week ${selectedWeek+1}。</p>`,async()=>{const result=await api(`/api/projects/${active}/next-week`,{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});selectedWeek=result.data.week;await load();$('#modal').close();route('week');toast('已归档并建立下一周');},'归档并开始');}
 function setFolds(open,scope=$('#view')){scope.querySelectorAll('details[data-fold]').forEach(el=>{el.open=open;folds.set(el.dataset.fold,open);});}
 const actions={
+ 'check-integrity':checkIntegrity,
  'agent-access':showAgentAccess,'copy-agent-command':()=>copyAgentAccess('command'),
  'copy-agent-url':()=>copyAgentAccess('url'),'copy-agent-access':()=>copyAgentAccess('instructions'),
  'information-flag':editInformationFlag,
@@ -361,7 +436,26 @@ document.addEventListener('change',event=>{const id=event.target.dataset.roleSce
 document.addEventListener('toggle',event=>{if(event.target.isConnected&&event.target.dataset.fold)folds.set(event.target.dataset.fold,event.target.open);},true);
 $('#project-select').onchange=event=>{active=event.target.value;selectedWeek=meta().current.week;render();};
 $('#close-modal').onclick=()=>$('#modal').close();
-$('#import-file').onchange=async event=>{const file=event.target.files[0];if(!file)return;try{if(file.size>5_000_000)throw Error('导入文件不能超过 5 MB');const bundle=JSON.parse(await file.text());if(bundle.schemaVersion!==2||!bundle.files?.['project.json'])throw Error('请选择版本 2 的项目 JSON 导出包');modal('导入本地项目',`<p>将导入 ${e(bundle.files['project.json'].name)}。已有相同 ID 的项目不会被覆盖。</p>`,async()=>{const result=await api('/api/import',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(bundle)});active=result.data.id;selectedWeek=null;await load();$('#modal').close();route('overview');},'导入');}catch(error){toast(error.message);}finally{event.target.value='';}};
-window.addEventListener('hashchange',()=>{render();window.scrollTo(0,0);});
+$('#import-file').onchange=async event=>{
+  const file=event.target.files[0];
+  if(!file)return;
+  try{
+    const limit=workspace.projectPackageMaxBytes;
+    if(!limit)throw Error('请先重新读取本地资料');
+    if(file.size>limit)throw Error(`整项目 JSON 不能超过 ${limit/1_000_000} MB，请复制整个项目目录迁移`);
+    const bundle=JSON.parse(await file.text());
+    if(bundle.schemaVersion!==2||!bundle.files?.['project.json'])throw Error('请选择版本 2 的项目 JSON 导出包');
+    modal('导入本地项目',`<p>将导入 ${e(bundle.files['project.json'].name)}。已有相同 ID 的项目不会被覆盖。</p>`,async()=>{
+      const result=await api('/api/import',{method:'POST',headers:{'Content-Type':'application/json'},body:file});
+      active=result.data.id;selectedWeek=null;await load();$('#modal').close();route('overview');
+    },'导入');
+  }catch(error){toast(error.message);}finally{event.target.value='';}
+};
+window.addEventListener('hashchange',()=>{
+  if(needsHistory()&&!loadedHistory){
+    load().catch(error=>storageStatus('文件读取失败：'+error.message,true));
+  }else render();
+  window.scrollTo(0,0);
+});
 load().catch(error=>{storageStatus('JSON 读取失败',true);$('#view').innerHTML=`<div class="card empty"><h2>无法读取本地资料</h2><p>${e(error.message)}</p><p>修正 JSON 或启动本地服务后刷新即可。已有文件不会被重置。</p></div>`;});
 setInterval(()=>{if(saving||$('#modal').open||document.hidden)return;load(true).catch(error=>storageStatus('文件读取失败：'+error.message,true));},5000);

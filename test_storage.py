@@ -3,8 +3,10 @@ from pathlib import Path
 import shutil
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from storage import ACTIVE_DIR, BACKUP_DIR, Repository, REPORT_FIELDS, atomic_write, encode
+from storage import (ACTIVE_DIR, BACKUP_DIR, Repository, REPORT_FIELDS, atomic_write,
+                     blank_week, blank_handoff, encode)
 
 
 class StorageTests(unittest.TestCase):
@@ -179,6 +181,227 @@ class StorageTests(unittest.TestCase):
         self.assertFalse(self.repo.path(self.id, 'current/week01.json').exists())
         self.repo.bundle()
 
+    def archive(self, week):
+        self.save(f'current/week{week:02}.json', lambda doc: doc['days'][0].update(status='已完成'))
+        self.save(f'current/week{week:02}-handoff.json', lambda doc: doc.update(status='已完成'))
+        self.repo.next_week(self.id)
+
+    def snapshot(self, directory=None):
+        root = directory or self.repo.project_directory(self.id)
+        return {p.relative_to(root): p.read_bytes() for p in root.rglob('*') if p.is_file()}
+
+    def assert_rejected_everywhere(self, path, data):
+        # Compare the same records as an incoming package and as existing files.
+        files = self.repo.export_project(self.id)['files']
+        files.update(data)
+        target = Repository(Path(self.temp.name) / 'import')
+        with self.assertRaisesRegex(ValueError, path):
+            target.install(files)
+        self.assertEqual(list(target.projects_dir.iterdir()), [])
+        for name, doc in data.items():
+            atomic_write(self.repo.path(self.id, name), encode(doc))
+        before = self.snapshot()
+        report = self.repo.check_integrity()
+        self.assertFalse(report['ok'])
+        self.assertTrue(any(path in issue['path'] for issue in report['issues']), report)
+        with self.assertRaisesRegex(ValueError, path):
+            self.repo.export_project(self.id)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_finalized_current_with_pending_day_is_not_portable_but_can_be_reopened(self):
+        name = 'current/week01-handoff.json'
+        self.assert_rejected_everywhere(name, {name: dict(blank_handoff(1), status='已完成')})
+        shown = self.repo.workspace()[0]['projects'][0]
+        self.assertEqual(shown['handoffIssues'][0]['path'], name)
+        with self.assertRaises(ValueError):
+            self.repo.next_week(self.id)
+        self.save(name, lambda doc: doc.update(status='进行中'))
+        self.assertTrue(self.repo.check_integrity()['ok'])
+        self.assertNotIn('handoffIssues', self.repo.workspace()[0]['projects'][0])
+
+    def test_finalized_history_cannot_contain_unfinished_days(self):
+        self.archive(1)
+        self.assert_rejected_everywhere('history/week01-handoff.json', {'history/week01.json': blank_week(1)})
+        self.assertNotIn('history/week01.json', self.repo.bundle(tolerate_history=True)[0]['projects'][0]['files'])
+        self.save('current/week02.json', lambda doc: doc['days'][0].update(summary='可继续'))
+
+    def test_future_history_is_rejected_before_advancing_even_with_three_digit_alias(self):
+        self.save('current/week01.json', lambda doc: doc['days'][0].update(status='休息'))
+        self.save('current/week01-handoff.json', lambda doc: doc.update(status='已完成'))
+        self.assert_rejected_everywhere('history/week002', {'history/week002.json': blank_week(2),
+                                                           'history/week002-handoff.json': blank_handoff(2)})
+        before = self.snapshot()
+        with self.assertRaises(FileExistsError):
+            self.repo.next_week(self.id)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_every_archive_destination_is_checked_before_any_writes_or_backups(self):
+        self.save('current/week01.json', lambda doc: doc['days'][0].update(status='已完成'))
+        self.save('current/week01-handoff.json', lambda doc: doc.update(status='已完成'))
+        for name in ['history/week01-handoff.json', 'history/week01.json', 'history/week02.json',
+                     'history/week03-handoff.json', 'current/week02-handoff.json', 'current/week02.json']:
+            with self.subTest(name=name):
+                path = self.repo.path(self.id, name)
+                atomic_write(path, b'conflict')
+                before = self.snapshot()
+                with self.assertRaises(FileExistsError):
+                    self.repo.next_week(self.id)
+                self.assertEqual(self.snapshot(), before)
+                path.unlink()
+        self.assertEqual(self.repo.next_week(self.id), 2)
+        self.assertTrue(self.repo.check_integrity()['ok'])
+
+    def test_archive_write_failure_restores_originals_and_retry_works(self):
+        self.save('current/week01.json', lambda doc: doc['days'][0].update(status='已完成'))
+        self.save('current/week01-handoff.json', lambda doc: doc.update(status='已完成'))
+        active = self.repo.project_directory(self.id) / ACTIVE_DIR
+        before = self.snapshot(active)
+        for failed in ['history/week01-handoff.json', 'current/week02.json', 'project.json']:
+            def fail_one(path, raw):
+                if path == active / failed:
+                    raise OSError('模拟写入失败')
+                atomic_write(path, raw)
+            with self.subTest(failed=failed), patch('storage.atomic_write', side_effect=fail_one):
+                with self.assertRaisesRegex(OSError, '模拟写入失败'):
+                    self.repo.next_week(self.id)
+                self.assertEqual(self.snapshot(active), before)
+        self.assertEqual(self.repo.next_week(self.id), 2)
+        self.assertTrue(self.repo.check_integrity()['ok'])
+
+    def test_retry_keeps_identical_preexisting_files_even_if_second_move_fails(self):
+        self.save('current/week01.json', lambda doc: doc['days'][0].update(status='休息'))
+        self.save('current/week01-handoff.json', lambda doc: doc.update(status='已完成'))
+        active = self.repo.project_directory(self.id) / ACTIVE_DIR
+        current = active / 'current/week01-handoff.json'
+        atomic_write(active / 'history/week01-handoff.json', current.read_bytes())
+        atomic_write(active / 'current/week02.json', encode(blank_week(2)))
+        before = self.snapshot(active)
+        from os import replace
+        def fail_move(source, target):
+            if source == current:
+                raise OSError('模拟文件占用')
+            replace(source, target)
+        with patch('storage.os.replace', side_effect=fail_move), self.assertRaisesRegex(OSError, '文件占用'):
+            self.repo.next_week(self.id)
+        self.assertEqual(self.snapshot(active), before)
+        self.assertEqual(self.repo.next_week(self.id), 2)
+        self.assertTrue(self.repo.check_integrity()['ok'])
+
+    def test_workspace_handles_invalid_unicode_and_an_incomplete_project_with_only_backups(self):
+        broken = self.repo.create('编码异常')
+        path = self.repo.path(broken, 'project.json')
+        doc = json.loads(path.read_bytes())
+        doc['name'] = chr(0xD800)
+        path.write_bytes(json.dumps(doc).encode('ascii'))
+        backup = self.repo.project_directory('moved') / BACKUP_DIR / 'project.json'
+        atomic_write(backup, b'preserve')
+        data, _ = self.repo.workspace()
+        self.assertEqual([p['id'] for p in data['projects']], [self.id])
+        self.assertEqual({i['projectId'] for i in data['projectIssues']}, {broken, 'moved'})
+        self.assertEqual(backup.read_bytes(), b'preserve')
+        self.assertFalse((backup.parent.parent / ACTIVE_DIR).exists())
+
+    def test_single_file_save_cannot_bypass_the_archive_flow(self):
+        atomic_write(self.repo.path(self.id, 'current/week02.json'), encode(blank_week(2)))
+        before = self.snapshot()
+        with self.assertRaisesRegex(ValueError, '归档'):
+            self.save('project.json', lambda doc: doc['current'].update(week=2))
+        self.assertEqual(self.snapshot(), before)
+
+    def test_history_errors_are_isolated_by_pair_and_reported_without_touching_files(self):
+        self.seed_stage()
+        for week in (1, 2, 3):
+            self.archive(week)
+        broken = self.repo.path(self.id, 'history/week03.json')
+        missing = self.repo.path(self.id, 'history/week02-handoff.json')
+        good_week, good_handoff = broken.read_bytes(), missing.read_bytes()
+        broken.write_bytes(b'{\n "week" 3}')
+        missing.unlink()
+        other = self.repo.create('另一项目')
+        self.repo.path(other, 'current/week01.json').write_bytes(b'not json')
+        def snapshot():
+            return {p: p.read_bytes() for p in self.repo.projects_dir.rglob('*') if p.is_file()}
+        before = snapshot()
+        report = self.repo.check_integrity()
+        self.assertEqual(snapshot(), before)
+        self.assertFalse(report['ok'])
+        self.assertEqual(report['projectCount'], 2)
+        errors = {(x['projectId'], x['path']): x['message'] for x in report['issues']}
+        self.assertEqual(len(errors), 3)
+        self.assertIn('第 2 行', errors[self.id, 'history/week03.json'])
+        self.assertIn('缺少文件', errors[self.id, 'history/week02-handoff.json'])
+        self.assertIn((other, 'current/week01.json'), errors)
+        issues = []
+        files = self.repo.files(self.id, history_issues=issues)
+        self.assertEqual(len(issues), 2)
+        self.assertEqual({p for p in files if p.startswith('history/')},
+                         {'history/week01.json', 'history/week01-handoff.json'})
+        locations = self.repo.locations(self.id)
+        previous = next(i for i in locations['reading_files'] if i['key'] == 'previous-handoff')
+        self.assertTrue(previous['path'].endswith('week01-handoff.json'))
+        self.assertEqual(locations['historyIssues'], issues)
+        with self.assertRaisesRegex(ValueError, 'history/week03.json'):
+            self.repo.export_project(self.id)
+        with self.assertRaisesRegex(ValueError, 'history/week03.json'):
+            self.save('roadmap.json', lambda doc: doc.update(stages=[]))
+        self.assertEqual(snapshot(), before)
+        self.save('current/week04.json', lambda doc: doc.update(stageId='prototype'))
+        with self.assertRaisesRegex(ValueError, '阶段不存在'):
+            self.save('current/week04.json', lambda doc: doc.update(stageId='missing'))
+        self.assertEqual(broken.read_bytes(), b'{\n "week" 3}')
+        self.assertFalse(missing.exists())
+        broken.write_bytes(good_week)
+        missing.write_bytes(good_handoff)
+        self.assertEqual(len(self.repo.export_project(self.id)['files']), 10)
+
+    def test_history_stage_links_still_protect_roadmap_and_import(self):
+        self.seed_stage()
+        self.save('current/week01.json', lambda doc: doc.update(stageId='prototype'))
+        self.archive(1)
+        with self.assertRaisesRegex(ValueError, 'history/week01.json'):
+            self.save('roadmap.json', lambda doc: doc.update(stages=[]))
+        files = self.repo.export_project(self.id)['files']
+        files['project.json']['id'] = 'restored'
+        files['roadmap.json']['stages'] = []
+        with self.assertRaisesRegex(ValueError, 'history/week01.json'):
+            self.repo.install(files)
+        self.assertFalse(self.repo.project_directory('restored').exists())
+        self.repo.path(self.id, 'roadmap.json').write_bytes(encode(files['roadmap.json']))
+        report = self.repo.check_integrity()
+        self.assertEqual(report['issues'][0]['path'], 'history/week01.json')
+        self.assertEqual(self.repo.bundle(include_history=False)[0]['projects'][0]['id'], self.id)
+        with self.assertRaises(ValueError):
+            self.repo.bundle()
+
+    def test_strict_checks_catch_extra_current_files_and_conflicting_imports(self):
+        self.archive(1)
+        files = self.repo.export_project(self.id)['files']
+        stray = self.repo.path(self.id, 'current/week01.json')
+        stray.write_bytes(encode(files['history/week01.json']))
+        self.assertEqual(self.repo.check_integrity()['issues'][0]['path'], 'current/week01.json')
+        with self.assertRaisesRegex(ValueError, 'current/week01.json'):
+            self.repo.export_project(self.id)
+        files['project.json']['id'] = 'duplicate'
+        for suffix in ('.json', '-handoff.json'):
+            files['history/week02' + suffix] = files['current/week02' + suffix]
+        with self.assertRaisesRegex(ValueError, 'history/week02'):
+            self.repo.install(files)
+        self.assertFalse(self.repo.project_directory('duplicate').exists())
+
+    def test_history_invalid_handoff_and_alias_do_not_break_other_weeks(self):
+        self.archive(1)
+        self.archive(2)
+        self.archive(3)
+        self.repo.path(self.id, 'history/week03-handoff.json').write_bytes(b'\xff')
+        self.repo.path(self.id, 'history/week002.json').write_bytes(b'{}')
+        result = self.repo.bundle(tolerate_history=True)[0]['projects'][0]
+        self.assertEqual(len(result['historyIssues']), 2)
+        self.assertIn('history/week01.json', result['files'])
+        self.assertNotIn('history/week03.json', result['files'])
+        self.assertNotIn('history/week02.json', result['files'])
+        self.assertIn('current/week04.json', result['files'])
+        self.assertFalse(self.repo.check_integrity()['ok'])
+
     def test_locations_follow_the_data_directory_without_writing_records(self):
         repo = Repository(Path(self.temp.name) / '自选 资料目录')
         project_id = repo.create('路径测试')
@@ -258,6 +481,17 @@ class StorageTests(unittest.TestCase):
         self.assertEqual(files['project.json']['current'], {'week': 2, 'day': 1})
         self.assertEqual(files['history/week01.json']['days'][0]['summary'], '历史记录')
         self.assertEqual(files['history/week01-handoff.json']['summary'], '历史周交接')
+
+    def test_copying_to_new_id_preserves_current_week_and_collaboration(self):
+        before = self.repo.read(self.id, 'current/week01.json')[0]
+        self.seed_stage()
+        self.save('project.json', lambda d: d.update(collaboration=['先说明设计，再逐步实现']))
+        files = {name: file['data'] for name, file in self.repo.files(self.id).items()}
+        files['project.json'] = dict(files['project.json'], id='restored-project')
+        self.repo.install(files)
+        self.assertEqual(self.repo.read('restored-project', 'current/week01.json')[0], before)
+        self.assertEqual(self.repo.read('restored-project', 'roadmap.json')[0], files['roadmap.json'])
+        self.assertEqual(self.repo.read('restored-project', 'project.json')[0]['collaboration'], ['先说明设计，再逐步实现'])
 
     def test_stage_references_must_survive_roadmap_updates(self):
         self.seed_stage()

@@ -14,7 +14,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from urllib.request import Request, urlopen
 
 from operations import WRITES, apply_operation, get_context
-from storage import Repository, MAX_BYTES
+from storage import Repository, MAX_BYTES, MAX_PACKAGE_BYTES, require_complete
 from app_paths import agent_command, default_data_directory, resource_directory
 from platform_support import open_path
 
@@ -24,6 +24,7 @@ AGENT_API = re.compile(r'^/api/projects/([a-z][a-z0-9-]{0,63})/agent/([a-z-]+)$'
 FILE_API = re.compile(r'^/api/projects/([a-z][a-z0-9-]{0,63})/files/(.+)$')
 WEEK_API = re.compile(r'^/api/projects/([a-z][a-z0-9-]{0,63})/next-week$')
 LOCATIONS_API = re.compile(r'^/api/projects/([a-z][a-z0-9-]{0,63})/locations$')
+EXPORT_API = re.compile(r'^/api/projects/([a-z][a-z0-9-]{0,63})/export$')
 OPEN_LOCATION_API = re.compile(r'^/api/projects/([a-z][a-z0-9-]{0,63})/open-location$')
 
 
@@ -69,7 +70,10 @@ def make_server(repository, port=4173):
             super().end_headers()
 
         def respond(self, status, data=None, revision=None):
-            raw = json.dumps(data, ensure_ascii=False).encode('utf-8') if data is not None else b''
+            if isinstance(data, bytes):
+                raw = data
+            else:
+                raw = json.dumps(data, ensure_ascii=False, allow_nan=False).encode('utf-8') if data is not None else b''
             self.send_response(status)
             self.send_header('Content-Type', 'application/json; charset=utf-8')
             self.send_header('Content-Length', str(len(raw)))
@@ -94,12 +98,12 @@ def make_server(repository, port=4173):
                 raise ValueError('写入网址不接受参数。Agent 预演请在 JSON 正文中设置 "dryRun": true')
             return unquote(target.path)
 
-        def body(self, *, allow_preview=False):
+        def body(self, *, allow_preview=False, limit=MAX_BYTES):
             if self.headers.get_content_type() != 'application/json':
                 raise ValueError('请使用 application/json 提交资料')
             length = int(self.headers.get('Content-Length', '0'))
-            if not 0 < length <= MAX_BYTES:
-                raise ValueError('提交资料应为 1 字节至 5 MB')
+            if not 0 < length <= limit:
+                raise ValueError(f'提交资料应为 1 字节至 {limit // 1_000_000} MB')
             data = json.loads(self.rfile.read(length))
             if not allow_preview and isinstance(data, dict) and 'dryRun' in data:
                 raise ValueError('此接口不支持 dryRun，未执行操作。请使用 Agent 写入接口预演')
@@ -125,19 +129,27 @@ def make_server(repository, port=4173):
             try:
                 if path == '/api/health':
                     self.respond(200, {'app': APP_ID, 'data_directory': str(repository.directory)})
+                elif path == '/api/integrity':
+                    self.respond(200, repository.check_integrity())
+                elif (match := EXPORT_API.fullmatch(path)):
+                    self.respond(200, repository.export_bytes(match[1]))
                 elif path == '/api/workspace':
-                    data, revision = repository.bundle()
+                    query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+                    if query and query != {'history': ['skip']}:
+                        raise ValueError('仅支持 history=skip 跳过历史周')
+                    data, revision = repository.workspace(include_history=not query)
                     if self.headers.get('If-None-Match') == revision:
                         self.respond(304, revision=revision)
                     else:
                         self.respond(200, data, revision)
                 elif (match := AGENT_API.fullmatch(path)) and match[2] == 'get-context':
                     query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
-                    if (query.keys() - {'role', 'reports'} or len(query.get('role', [])) > 1
+                    if (query.keys() - {'role', 'reports', 'flags'} or any(len(v) != 1 for v in query.values())
                             or query.get('reports', ['latest']) not in (['latest'], ['all'])):
-                        raise ValueError('可选参数为 role=<角色ID> 与 reports=all')
+                        raise ValueError('可选参数为 role=<角色ID>、reports=all 和 flags=all，每项只能指定一次')
                     data = get_context(repository, match[1], role=query.get('role', [None])[0],
-                                       reports=query.get('reports') == ['all'])
+                                       reports=query.get('reports') == ['all'],
+                                       flags=query.get('flags', ['summary'])[0])
                     self.respond(200, data, '"' + data['version'] + '"')
                 elif (match := LOCATIONS_API.fullmatch(path)):
                     locations = repository.locations(match[1])
@@ -176,7 +188,8 @@ def make_server(repository, port=4173):
             try:
                 path = self.write_path()
                 agent = AGENT_API.fullmatch(path)
-                data = self.body(allow_preview=bool(agent and agent[2] in WRITES))
+                data = self.body(allow_preview=bool(agent and agent[2] in WRITES),
+                                 limit=MAX_PACKAGE_BYTES if path == '/api/import' else MAX_BYTES)
                 if path == '/api/stop':
                     self.respond(200, {'stopped': True})
                     threading.Thread(target=self.server.shutdown, daemon=True).start()
@@ -235,8 +248,9 @@ def main():
     args = parser.parse_args()
     repository = Repository(args.data_dir)
     if args.check:
-        data, _ = repository.bundle()
-        print(f"JSON 校验通过：{len(data['projects'])} 个项目。")
+        report = repository.check_integrity()
+        require_complete(report['issues'])
+        print(f"JSON 校验通过：{report['projectCount']} 个项目。")
         return
     existing = running_url(repository, args.port)
     if args.stop:

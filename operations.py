@@ -4,6 +4,7 @@ from datetime import datetime
 from storage import REPORT_FIELDS, STATUSES, etag, number, require_draft_handoff, text
 
 WRITES = ('add-report', 'advance-day', 'update-project', 'update-rules')
+FLAG_MODES = ('summary', 'all')
 PROJECT_FIELDS = {'description', 'contextNotes', 'constraints', 'runtime', 'structure', 'collaboration'}
 ROLE_FIELDS = {'title', 'summary', 'reads', 'sections', 'scenarios'}
 
@@ -49,11 +50,19 @@ class Current:
         return etag('|'.join(tags).encode('ascii')).strip('"')
 
 
-def get_context(repo, project_id, *, role=None, reports=False):
+def get_context(repo, project_id, *, role=None, reports=False, flags='summary'):
+    if flags not in FLAG_MODES:
+        raise ValueError('flags 须为 summary 或 all')
     with repo.locked():
         state = Current(repo, project_id)
     project, day = state.project, state.day
     records = day['reports']
+    markers = project.get('informationFlags', [])
+    if flags == 'summary':
+        # Keep actionable warnings intact. Only project confirmed obsolete entries.
+        markers = [item if item['status'] != 'outdated' else
+                   {key: item[key] for key in ('id', 'status', 'subject', 'replacement') if key in item}
+                   for item in markers]
     result = dict(projectId=project_id, name=project['name'], readOnly=project.get('readOnly', False),
                   version=state.version, week=state.week['week'], day=day['day'],
                   weekGoals=state.week['goals'], handoffStatus=state.handoff['status'],
@@ -62,7 +71,7 @@ def get_context(repo, project_id, *, role=None, reports=False):
                   reportCount=len(records), nextDay=state.next_day and state.next_day['day'],
                   constraints=project.get('constraints', ''), contextNotes=project.get('contextNotes', ''),
                   collaboration=project.get('collaboration', []),
-                  informationFlags=project.get('informationFlags', []))
+                  informationFlagsMode=flags, informationFlags=markers)
     if not records:
         previous = next((d for d in state.week['days'] if d['day'] == day['day'] - 1), None)
         if previous and previous['reports']:

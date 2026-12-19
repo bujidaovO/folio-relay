@@ -5,10 +5,10 @@ from pathlib import Path
 import sys
 import threading
 
-from app_paths import application_directory, default_data_directory, resource_directory, settings_path
+from app_paths import APP_VERSION, application_directory, default_data_directory, resource_directory, settings_path
 from local_server import make_server, running_url
 from platform_support import open_path, set_window_theme
-from storage import Repository, atomic_write, encode, MAX_BYTES
+from storage import Repository, atomic_write, encode, encode_export, MAX_BYTES, require_complete
 
 
 _settings_lock = threading.Lock()
@@ -84,10 +84,17 @@ class DesktopBridge:
         return True
 
     def save_json(self, name, value):
+        return self._save_bytes(name, encode_export(value))
+
+    def export_project(self, project_id):
+        # Keep large packages out of the browser-to-native JSON bridge.
+        raw = self._session.repository.export_bytes(project_id)
+        return self._save_bytes(project_id + '-project.json', raw)
+
+    def _save_bytes(self, name, raw):
         import webview
         if not isinstance(name, str) or Path(name).name != name or not name.endswith('.json'):
             raise ValueError('导出文件名应为 JSON')
-        raw = encode(value)
         selected = self._window.create_file_dialog(webview.FileDialog.SAVE,
                     save_filename=name, file_types=('JSON 文件 (*.json)',))
         if not selected:
@@ -113,7 +120,7 @@ class DesktopBridge:
             raise ValueError('请选择包含 projects 文件夹的资料根目录。')
         replacement = LocalSession(directory)
         try:
-            replacement.repository.bundle()
+            replacement.repository.workspace(include_history=False)
             _update_settings({'dataDirectory': str(directory),
                               'applicationDirectory': str(application_directory())})
             self._window.load_url(self._page_url(replacement))
@@ -146,8 +153,9 @@ def main():
         for name in ('dist/index.html', 'dist/app.js', 'dist/style.css', 'dist/reading-plan.js', 'dist/help.js', 'dist/theme.js', 'dist/brand.svg', '记录读写说明.md'):
             if not (root / name).is_file():
                 raise FileNotFoundError('缺少应用资源：' + name)
-        projects = Repository(args.data_dir).bundle()[0]['projects']
-        print(f'应用资源及 JSON 校验通过：{len(projects)} 个项目。')
+        report = Repository(args.data_dir).check_integrity()
+        require_complete(report['issues'])
+        print(f"项目札记 v{APP_VERSION} 应用资源及 JSON 校验通过：{report['projectCount']} 个项目。")
         return
 
     import webview
@@ -155,7 +163,7 @@ def main():
     session = LocalSession(args.data_dir)
     bridge = DesktopBridge(session)
     try:
-        window = webview.create_window('项目札记', bridge._page_url(session), js_api=bridge,
+        window = webview.create_window(f'项目札记 v{APP_VERSION}', bridge._page_url(session), js_api=bridge,
                     width=1200, height=820, min_size=(820, 600), text_select=True,
                     background_color='#05070b' if bridge.get_theme() == 'dark' else '#f4f8fc')
         bridge._window = window

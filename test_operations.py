@@ -70,6 +70,46 @@ class OperationTests(unittest.TestCase):
             self.context(role='missing')
         self.assertFalse(self.backups())
 
+    def test_only_outdated_flags_are_compact_and_both_modes_share_the_write_version(self):
+        review = dict(id='check', subject='端口', reason='核对实际监听地址', status='needs_review',
+                      week=1, day=1, extension='保留')
+        old = dict(review, id='old', subject='旧地址', status='outdated',
+                   replacement='runtime.start', reason='已迁移' * 100)
+        flags = [old, review, dict(old, id='another', replacement='')]
+        self.change('project.json', lambda doc: doc.update(informationFlags=flags))
+        original = self.repo.read(self.id, 'project.json')
+        summary = self.context(role='writer')
+        full = self.context(role='writer', flags='all')
+        self.assertEqual(summary['informationFlagsMode'], 'summary')
+        self.assertEqual(summary['informationFlags'][0],
+                         dict(id='old', subject='旧地址', status='outdated', replacement='runtime.start'))
+        self.assertEqual(summary['informationFlags'][1], review)
+        self.assertEqual(len(summary['informationFlags']), len(flags))
+        self.assertEqual(full['informationFlags'], flags)
+        self.assertEqual(summary['version'], full['version'])
+        self.assertEqual(self.repo.read(self.id, 'project.json'), original)
+        self.change('project.json', lambda doc: doc['informationFlags'][0].update(reason='新依据'))
+        self.assertEqual(self.context()['informationFlags'], summary['informationFlags'])
+        with self.assertRaises(FileExistsError):
+            self.execute('add-report', report_payload(), summary['version'])
+        with self.assertRaises(ValueError):
+            self.context(flags='none')
+
+    def test_current_agent_operations_and_preview_never_scan_history(self):
+        broken = self.repo.path(self.id, 'history/week02.json')
+        broken.parent.mkdir()
+        broken.write_bytes(b'{invalid')
+        with patch.object(self.repo, '_history_pairs', side_effect=AssertionError('history scan')):
+            preview = self.execute('add-report', report_payload(), dry_run=True)
+            self.assertFalse(preview['saved'])
+            self.assertFalse(self.backups())
+            saved = self.execute('add-report', report_payload())
+            self.assertEqual(self.context()['latestReport']['id'], saved['reportId'])
+            self.execute('advance-day', dict(week=1, day=1), saved['version'])
+            self.assertEqual(self.context()['day'], 2)
+        self.assertEqual(len(self.backups()), 2)
+        self.assertEqual(broken.read_bytes(), b'{invalid')
+
     def test_append_reports_unique_ids_time_readback_and_exact_backup(self):
         old = dict(report_payload()['report'], id='W01D01-part02', completed='之前', custom=True)
         self.change(self.path, lambda doc: doc['days'][0]['reports'].append(old))
@@ -240,6 +280,10 @@ class OperationTests(unittest.TestCase):
         self.assertEqual(context['role']['id'], 'writer')
         self.assertEqual(context['version'], self.version)
         payload = report_payload(version=context['version'])
+        full = run('get-context', '--flags', 'all', '--reports', '--role', 'writer')
+        self.assertEqual(json.loads(full.stdout)['informationFlagsMode'], 'all')
+        self.assertNotEqual(run('get-context', '--flags', 'unknown').returncode, 0)
+        self.assertNotEqual(run('add-report', '--flags', 'all', payload=payload).returncode, 0)
         result = run('add-report', '--dry-run', payload=payload)
         self.assertFalse(json.loads(result.stdout)['saved'])
         self.assertFalse(self.backups())

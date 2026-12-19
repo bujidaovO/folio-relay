@@ -209,3 +209,10 @@ html{scrollbar-color:var(--strong-line) var(--bg)}
 .agent-method h3{font-size:15px;margin-bottom:8px}
 .agent-feedback{color:var(--accent);font-size:14px;margin-top:10px}
 .agent-feedback:empty{display:none}
+
+#project-notice,#history-notice{margin-top:12px;overflow-wrap:anywhere}
+.integrity-issues{list-style:none;padding:0;margin:18px 0}
+.integrity-issues li{border-top:1px solid var(--line);padding:14px 0;overflow-wrap:anywhere}
+.integrity-issues code{display:block;color:var(--code);font-size:14px}
+.integrity-issues p{margin:4px 0 0;color:var(--error)}
+#project-notice:not([hidden]) + #notice{margin-top:12px}
