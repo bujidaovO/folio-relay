@@ -8,6 +8,7 @@ from urllib.error import URLError
 from urllib.request import urlopen
 
 from desktop import DesktopBridge, LocalSession
+from storage import MAX_BYTES, Repository
 import app_paths
 import platform_support
 
@@ -83,6 +84,39 @@ class DesktopTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 bridge.save_json('../bad.json', {})
 
+    def test_native_export_roundtrips_large_packages_but_never_overwrites_on_invalid_data(self):
+        fake = SimpleNamespace(FileDialog=SimpleNamespace(SAVE=1))
+        with tempfile.TemporaryDirectory() as directory, patch.dict('sys.modules', webview=fake):
+            root = Path(directory)
+            repo = Repository(root / 'source')
+            project_id = repo.create('演示')
+            for name in ['project.json', 'current/week01.json']:
+                doc, tag = repo.read(project_id, name)
+                doc['extension'] = ['文' * 95_000] * 10
+                repo.save(project_id, name, doc, tag)
+            target = root / 'export.json'
+            bridge = DesktopBridge(SimpleNamespace(repository=repo))
+            bridge._window = Mock()
+            bridge._window.create_file_dialog.return_value = [str(target)]
+            self.assertTrue(bridge.export_project(project_id)['saved'])
+            original = target.read_bytes()
+            self.assertGreater(len(original), MAX_BYTES)
+            self.assertEqual(original, repo.export_bytes(project_id))
+            package = json.loads(original)
+            restored = Repository(root / 'restored')
+            restored.install(package['files'])
+            self.assertEqual(restored.export_project(project_id), package)
+            self.assertTrue(bridge.save_json('export.json', package)['saved'])
+            with self.assertRaisesRegex(ValueError, '5 MB'):
+                bridge.save_json('week.json', {'notes': 'a' * MAX_BYTES})
+            with patch('storage.MAX_PACKAGE_BYTES', len(original)-1), self.assertRaisesRegex(ValueError, '100 MB'):
+                bridge.export_project(project_id)
+            repo.path(project_id, 'current/week01.json').write_bytes(b'{bad')
+            with self.assertRaisesRegex(ValueError, 'current/week01.json'):
+                bridge.export_project(project_id)
+            self.assertEqual(target.read_bytes(), original)
+            self.assertEqual(bridge._window.create_file_dialog.call_count, 2)
+
     def test_app_resources_and_user_data_are_separate(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -104,6 +138,33 @@ class DesktopTests(unittest.TestCase):
             (root/'项目资料').mkdir()
             with patch('app_paths.application_directory', return_value=root/'项目札记'), patch('app_paths.sys.platform', 'win32'), patch('app_paths.settings_path', return_value=root/'settings.json'), patch.dict('os.environ', {'PROJECT_NOTES_DATA_DIR': ''}):
                 self.assertEqual(app_paths.default_data_directory(), root/'项目资料')
+
+    def test_windows_upgrade_keeps_selected_data_and_can_move_beside_existing_projects(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            program = root/'新版 程序'/'项目札记'
+            program.mkdir(parents=True)
+            sibling = program.parent/'项目资料'
+            sibling.mkdir()
+            chosen = root/'自选资料'
+            chosen.mkdir()
+            settings = root/'settings.json'
+            settings.write_text(json.dumps({'applicationDirectory': str(program),
+                                            'dataDirectory': str(chosen)}), encoding='utf-8')
+            with patch('app_paths.sys.platform', 'win32'), patch('app_paths.sys.frozen', True, create=True), \
+                 patch('app_paths.sys.executable', str(program/'项目札记.exe')), \
+                 patch('app_paths.settings_path', return_value=settings), \
+                 patch.dict('os.environ', {'PROJECT_NOTES_DATA_DIR': ''}):
+                self.assertEqual(app_paths.default_data_directory(), chosen.resolve())
+                program.rename(program.parent/'项目札记 旧版')
+                program.mkdir()
+                self.assertEqual(app_paths.default_data_directory(), chosen.resolve())
+                moved = program.parent/'项目札记 另一版'
+                moved.mkdir()
+                with patch('app_paths.sys.executable', str(moved/'项目札记.exe')):
+                    self.assertEqual(app_paths.default_data_directory(), sibling.resolve())
+                    (moved/'项目资料').mkdir()
+                    self.assertEqual(app_paths.default_data_directory(), (moved/'项目资料').resolve())
 
     def test_windows_lock_resets_the_position_before_unlocking(self):
         import os

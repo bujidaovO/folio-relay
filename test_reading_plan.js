@@ -69,6 +69,8 @@ test('agent access uses the live project address and selected role without persi
   assert.equal(access.url,'http://127.0.0.1:4857/api/projects/demo/agent/get-context?role=execution');
   assert.match(access.command,/get-context demo --role execution$/);
   assert.match(access.instructions,/--dry-run/);
+  assert.match(access.instructions,/--flags all/);
+  assert.match(access.instructions,/&flags=all/);
   assert.match(access.instructions,/记录读写说明.md/);
   const message=ReadingPlan.startupMessage({name:'示例'},role,ReadingPlan.build(role,data,'daily'),access);
   assert.ok(message.includes(access.command));
@@ -80,5 +82,15 @@ test('read-only and HTTP-only projects never receive a write recipe',()=>{
   assert.equal(access.command,'');
   assert.match(access.instructions,/GET http:\/\/127.0.0.1:4174/);
   assert.match(access.instructions,/只读/);
+  assert.match(access.instructions,/\?flags=all/);
+  assert.doesNotMatch(access.instructions,/--flags/);
   assert.doesNotMatch(access.instructions,/add-report|advance-day|undefined/);
+});
+test('copied instructions warn about skipped history before relying on a previous handoff',()=>{
+  const data={...locations(),project_id:'demo',project_name:'示例',historyIssues:[{path:'history/week02.json'}]};
+  const access=ReadingPlan.agentAccess(data,'http://127.0.0.1:4174','execution');
+  const message=ReadingPlan.startupMessage({name:'示例'},role,ReadingPlan.build(role,data,'new-week'),access);
+  assert.match(message,/检查资料完整性/);
+  assert.match(message,/history\/week02.json/);
+  assert.match(message,/&flags=all/);
 });

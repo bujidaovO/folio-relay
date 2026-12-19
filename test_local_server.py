@@ -1,4 +1,5 @@
 import json
+import os
 from http.server import SimpleHTTPRequestHandler
 from pathlib import Path
 import subprocess
@@ -74,6 +75,68 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.request(self.file, 'PUT', data, {'If-Match': headers['ETag']})[0], 409)
         self.assertEqual(self.request(self.file, 'PUT', data)[0], 428)
 
+    def test_workspace_isolates_unreadable_projects_and_notices_repairs(self):
+        bad = self.repo.create('缺资料')
+        missing = self.repo.path(bad, 'project.json')
+        original = missing.read_bytes()
+        missing.unlink()
+        for url in ['/api/workspace', '/api/workspace?history=skip']:
+            status, headers, raw = self.request(url)
+            self.assertEqual(status, 200)
+            data = json.loads(raw)
+            self.assertEqual([p['id'] for p in data['projects']], [self.id])
+            self.assertEqual(data['projectIssues'][0]['projectId'], bad)
+            self.assertEqual(data['projectIssues'][0]['path'], 'project.json')
+            self.assertEqual(self.request(url, headers={'If-None-Match':headers['ETag']})[0], 304)
+        report = json.loads(self.request('/api/integrity')[2])
+        self.assertFalse(report['ok'])
+        self.assertEqual([(i['projectId'], i['path']) for i in report['issues']], [(bad, 'project.json')])
+        self.assertEqual(self.request(f'/api/projects/{self.id}/export')[0], 200)
+        self.assertEqual(self.request(f'/api/projects/{bad}/export')[0], 400)
+        missing.write_bytes(original)
+        status, _, raw = self.request(url, headers={'If-None-Match':headers['ETag']})
+        self.assertEqual(status, 200)
+        self.assertEqual(len(json.loads(raw)['projects']), 2)
+        self.assertFalse(json.loads(raw).get('projectIssues'))
+        self.repo.path(self.id, 'current/week01.json').write_bytes(b'bad')
+        missing.write_bytes(b'{}')
+        status, _, raw = self.request(url)
+        self.assertEqual(status, 200)
+        self.assertFalse(json.loads(raw)['projects'])
+        self.assertEqual({i['projectId'] for i in json.loads(raw)['projectIssues']}, {self.id, bad})
+
+    def test_multi_file_package_larger_than_single_record_roundtrips_over_http(self):
+        for week in range(1, 4):
+            for suffix in ('.json', '-handoff.json'):
+                name = f'current/week{week:02}' + suffix
+                doc, tag = self.repo.read(self.id, name)
+                if 'days' in doc:
+                    doc['days'][0].update(status='休息', goals=['例' * 90_000] * 7)
+                doc['status'] = '已完成'
+                self.repo.save(self.id, name, doc, tag)
+            self.repo.next_week(self.id)
+        status, _, raw = self.request(f'/api/projects/{self.id}/export')
+        self.assertEqual(status, 200)
+        self.assertGreater(len(raw), 5_000_000)
+        bundle = json.loads(raw)
+        bundle['files']['project.json']['id'] = 'restored'
+        self.assertEqual(self.request('/api/import', 'POST', bundle)[0], 201)
+        self.assertEqual(json.loads(self.request('/api/projects/restored/export')[2]), bundle)
+        bundle['files']['project.json']['id'] = 'too-large'
+        bundle['files']['current/week04.json']['goals'] = ['a' * 100_000] * 51
+        self.assertEqual(self.request('/api/import', 'POST', bundle)[0], 400)
+        self.assertFalse(self.repo.project_directory('too-large').exists())
+
+    def test_the_larger_body_limit_is_exclusive_to_project_import(self):
+        for path, method, size, label in [('/api/import', 'POST', 100_000_001, '100 MB'),
+                                         ('/api/projects', 'POST', 5_000_001, '5 MB'),
+                                         (self.file, 'PUT', 5_000_001, '5 MB')]:
+            with self.subTest(path=path):
+                headers = {'Content-Type': 'application/json', 'Content-Length': str(size), 'If-Match': '"test"'}
+                status, _, raw = self.request(path, method, headers=headers)
+                self.assertEqual(status, 400)
+                self.assertIn(label, json.loads(raw)['error'])
+
     def test_agent_context_and_write_preconditions(self):
         base = f'/api/projects/{self.id}/agent/'
         path = base + 'get-context'
@@ -135,6 +198,67 @@ class ServerTests(unittest.TestCase):
         self.assertFalse(json.loads(preview[2])['saved'])
         self.assertEqual(self.repo.bundle(), before)
         self.assertFalse(list((self.repo.project_directory(self.id) / '备份资料').rglob('*.json')))
+
+    def test_flags_http_modes_are_explicit_and_keep_the_same_etag(self):
+        flag = dict(id='old', subject='旧说明', reason='已替换', status='outdated', week=1, day=1)
+        project, tag = self.repo.read(self.id, 'project.json')
+        self.repo.save(self.id, 'project.json', dict(project, informationFlags=[flag]), tag)
+        path = f'/api/projects/{self.id}/agent/get-context'
+        _, headers, raw = self.request(path)
+        self.assertNotIn('reason', json.loads(raw)['informationFlags'][0])
+        status, full, raw = self.request(path + '?reports=all&flags=all')
+        self.assertEqual(status, 200)
+        self.assertEqual(full['ETag'], headers['ETag'])
+        self.assertEqual(json.loads(raw)['informationFlags'], [flag])
+        self.assertEqual(json.loads(raw)['reports'], [])
+        for query in ['flags=', 'flags=invalid', 'flags=summary&flags=all']:
+            self.assertEqual(self.request(path + '?' + query)[0], 400)
+
+    def test_broken_history_warns_on_browse_blocks_export_but_allows_current_writes(self):
+        for suffix in ('.json', '-handoff.json'):
+            name = 'current/week01' + suffix
+            doc, tag = self.repo.read(self.id, name)
+            if 'days' in doc:
+                doc['days'][0]['status'] = '已完成'
+            doc['status'] = '已完成'
+            self.repo.save(self.id, name, doc, tag)
+        self.repo.next_week(self.id)
+        old = self.repo.path(self.id, 'history/week01.json')
+        valid = old.read_bytes()
+        old.write_bytes(b'{invalid')
+        base = f'/api/projects/{self.id}'
+        for path in ['/api/integrity', base + '/export']:
+            self.assertEqual(self.request(path, headers={'Origin': 'https://example.com'})[0], 403)
+        status, headers, raw = self.request('/api/workspace')
+        self.assertEqual(status, 200)
+        item = json.loads(raw)['projects'][0]
+        self.assertNotIn('history/week01-handoff.json', item['files'])
+        self.assertEqual(item['historyIssues'][0]['path'], 'history/week01.json')
+        self.assertEqual(json.loads(self.request('/api/integrity')[2])['issues'], item['historyIssues'])
+        self.assertEqual(self.request(base + '/export')[0], 400)
+        self.assertEqual(self.request(base + '/locations')[0], 200)
+        with patch.object(self.repo, '_history_pairs', side_effect=AssertionError('unexpected history read')):
+            self.assertEqual(self.request('/api/workspace?history=skip')[0], 200)
+            current = self.file.replace('week01', 'week02')
+            _, tag, raw = self.request(current)
+            week = json.loads(raw)
+            week['days'][0]['summary'] = '继续记录'
+            self.assertEqual(self.request(current, 'PUT', week, {'If-Match': tag['ETag']})[0], 200)
+            _, tag, _ = self.request(base + '/agent/get-context')
+            body = dict(week=2, day=1, summary='新记录', status='进行中',
+                        report=dict(completed='完成', verification='', understanding='', issues='',
+                                    codeState='', nextStep=''))
+            saved = self.request(base + '/agent/add-report', 'POST', body, {'If-Match': tag['ETag']})
+            self.assertTrue(json.loads(saved[2])['saved'])
+        self.assertEqual(old.read_bytes(), b'{invalid')
+        old.write_bytes(valid)
+        status, _, raw = self.request('/api/workspace', headers={'If-None-Match': headers['ETag']})
+        self.assertEqual(status, 200)
+        self.assertNotIn('historyIssues', json.loads(raw)['projects'][0])
+        self.assertTrue(json.loads(self.request('/api/integrity')[2])['ok'])
+        exported = json.loads(self.request(base + '/export')[2])['files']
+        self.assertIn('history/week01-handoff.json', exported)
+        self.assertEqual(exported['current/week02.json']['days'][0]['summary'], '新记录')
 
     def test_open_page_cannot_write_after_another_client_finalizes_handoff(self):
         week, revision = self.repo.read(self.id, 'current/week01.json')
@@ -264,7 +388,11 @@ class ServerTests(unittest.TestCase):
         files = {name: file['data'] for name, file in self.repo.files(self.id).items()}
         relocated = Repository(moved.parent / '项目资料')
         relocated.install(files)
-        process = subprocess.Popen([sys.executable, '-u', str(moved / 'local_server.py'), '--port', '0'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        # This test exercises portable discovery, even if the test runner uses a custom root.
+        env = os.environ.copy()
+        env.pop('PROJECT_NOTES_DATA_DIR', None)
+        process = subprocess.Popen([sys.executable, '-u', str(moved / 'local_server.py'), '--port', '0'],
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
         try:
             line = process.stdout.readline().strip()
             self.assertTrue(line.startswith('项目札记已启动：http://127.0.0.1:'), line)
